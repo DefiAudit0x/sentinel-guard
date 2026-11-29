@@ -29,6 +29,7 @@ _TRANSACTION_FIELDS = {
     "known_malicious",
     "previous_interactions",
     "account_age_days",
+    "recipient_code_check",
 }
 _AMOUNT_PATTERN = re.compile(rf"(?:0|[1-9][0-9]{{0,{MAX_AMOUNT_DIGITS - 1}}})\Z")
 _ACCOUNT_ID_PATTERN = re.compile(r"[a-z0-9]+(?:[._-][a-z0-9]+)*\Z")
@@ -55,6 +56,7 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 from sentinel_guard.policy_engine import PolicyDecision  # noqa: E402
 from sentinel_guard.reporting import simulation_result_to_dict  # noqa: E402
+from sentinel_guard.risk_analyzer import recipient_code_signals  # noqa: E402
 from sentinel_guard.transaction_simulator import (  # noqa: E402
     EvaluationStatus,
     SimulationDecision,
@@ -103,6 +105,7 @@ def _empty_response(
             "risk_score": None,
             "reasons": [],
             "error": None,
+            "context": None,
         },
         "reasons": [reason],
     }
@@ -398,6 +401,15 @@ def evaluate_policy_request(
     ):
         if field in transaction and not isinstance(transaction[field], bool):
             return invalid(f"{field} must be a boolean")
+    if "recipient_code_check" in transaction:
+        try:
+            if any(field in transaction for field in (
+                "recipient_is_contract", "recipient_code_changed"
+            )):
+                raise ValueError("Conflicting recipient code signals")
+            recipient_code_signals(transaction["recipient_code_check"], recipient)
+        except ValueError as error:
+            return invalid(str(error))
 
     try:
         local_policy = _load_policy(policy_path)

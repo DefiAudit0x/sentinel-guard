@@ -168,6 +168,7 @@ async function runPreflight({
   adapterRunner = runWithTestPolicy,
   policyAdapterRunner = runWithTestPolicyOnly,
   walletCalls = {},
+  requireCodeIntegrity = true,
 } = {}) {
   return preflightTestnetNativeTransfer({
     connector: connectedTestnetConnector(["sender.testnet"], walletCalls),
@@ -177,6 +178,7 @@ async function runPreflight({
     fetchImpl,
     adapterRunner,
     policyAdapterRunner,
+    requireCodeIntegrity,
   });
 }
 
@@ -260,8 +262,7 @@ test("reads sender and recipient after policy-only allows, then matches the conf
   });
   assert.equal(Object.hasOwn(policyRequests[0].intent.transaction, "recipient_code_changed"), false);
   assert.equal(guardRequests.length, 1, "risk is evaluated once after verified account reads");
-  assert.equal(guardRequests[0].intent.transaction.recipient_is_contract, false);
-  assert.equal(guardRequests[0].intent.transaction.recipient_code_changed, false);
+  assert.equal(guardRequests[0].intent.transaction.recipient_code_check.status, "MATCHED");
   assert.equal(result.mode, "TESTNET_PREFLIGHT_READ_ONLY");
   assert.equal(result.status, "PREPARED_NOT_SUBMITTED");
   assert.equal(result.guard.status, "COMPLETED");
@@ -274,6 +275,7 @@ test("reads sender and recipient after policy-only allows, then matches the conf
     network: "testnet",
     accountId: "alice.testnet",
     codeHash: EMPTY_CODE_HASH,
+    baselineHash: EMPTY_CODE_HASH,
   });
   assert.equal(result.submitted, false);
   assert.deepEqual(rpcCalls.map(({ method }) => method), ["status", "query", "status", "query"]);
@@ -309,8 +311,8 @@ test("derives contract and unchanged-code signals from the recipient's matching 
 
   assert.equal(result.status, "PREPARED_NOT_SUBMITTED");
   assert.equal(result.recipientCodeCheck.status, "MATCHED");
-  assert.equal(requests[0].intent.transaction.recipient_is_contract, true);
-  assert.equal(requests[0].intent.transaction.recipient_code_changed, false);
+  assert.equal(requests[0].intent.transaction.recipient_code_check.codeHash, CONTRACT_HASH_A);
+  assert.equal(requests[0].intent.transaction.recipient_code_check.status, "MATCHED");
   assert.equal(result.guard.risk.risk_score, 5);
   assert.equal(calls[3].params.account_id, "alice.testnet");
   assertNoSigningOrSending(walletCalls);
@@ -374,8 +376,8 @@ for (const {
     assert.equal(result.recipientCodeCheck.codeHash, currentHash);
     assert.equal(Object.hasOwn(policyRequests[0].intent.transaction, "recipient_code_changed"), false);
     assert.equal(requests.length, 1);
-    assert.equal(requests[0].intent.transaction.recipient_is_contract, recipientIsContract);
-    assert.equal(requests[0].intent.transaction.recipient_code_changed, true);
+    assert.equal(requests[0].intent.transaction.recipient_code_check.codeHash !== EMPTY_CODE_HASH, recipientIsContract);
+    assert.equal(requests[0].intent.transaction.recipient_code_check.status, "CHANGED");
     assert.equal(calls[3].params.account_id, "alice.testnet");
     assert.equal(result.submitted, false);
     assertNoSigningOrSending(walletCalls);
@@ -405,7 +407,7 @@ test("known_malicious remains caller-supplied and is passed to final risk unchan
 });
 
 test("caller context cannot supply reserved recipient contract or code-change flags", () => {
-  for (const field of ["recipient_is_contract", "recipient_code_changed"]) {
+  for (const field of ["recipient_is_contract", "recipient_code_changed", "recipient_code_check"]) {
     assert.throws(() => makeTransferIntent({
       recipient: "alice.testnet",
       amountYocto: "1",
@@ -438,6 +440,64 @@ test("missing operator baseline returns UNKNOWN/NEEDS_REVIEW before wallet or RP
   assert.equal(rpcCalls, 0);
   assert.equal(walletCalls.wallet || 0, 0);
   assertNoSigningOrSending(walletCalls);
+});
+
+test("native Transfer without a configured integrity policy needs no baseline or invented history", async () => {
+  delete process.env[CODE_HASH_BASELINES_ENV_VAR];
+  for (const codeHash of [EMPTY_CODE_HASH, CONTRACT_HASH_A]) {
+    const { fetchImpl } = rpcFetchStub({ accountsById: { "alice.testnet": { code_hash: codeHash } } });
+    const walletCalls = {};
+    const result = await preflightTestnetNativeTransfer({
+      connector: connectedTestnetConnector(["sender.testnet"], walletCalls),
+      recipient: "alice.testnet", amountYocto: "1000000000000000000000", context: {}, fetchImpl,
+      adapterRunner: runWithTestPolicy, policyAdapterRunner: runWithTestPolicyOnly,
+    });
+    assert.equal(result.status, "PREPARED_NOT_SUBMITTED");
+    assert.equal(result.guard.risk.risk_score, 0, "recipient WASM is not executed by a native Transfer");
+    assert.deepEqual(result.recipientCodeCheck, {
+      status: "NOT_APPLICABLE", network: "testnet", accountId: "alice.testnet", codeHash, baselineHash: null,
+    });
+    assert.deepEqual(result.intent.transaction.recipient_code_check, result.recipientCodeCheck);
+    assert.equal(Object.hasOwn(result.intent.transaction, "account_age_days"), false);
+    assert.equal(Object.hasOwn(result.intent.transaction, "previous_interactions"), false);
+    assert.equal(process.env[CODE_HASH_BASELINES_ENV_VAR], undefined, "observations must never create a baseline");
+    assert.equal(result.submitted, false);
+    assertNoSigningOrSending(walletCalls);
+  }
+});
+
+test("an existing operator baseline retains code-change blocking by default", async () => {
+  const { fetchImpl } = rpcFetchStub({ accountsById: { "alice.testnet": { code_hash: CONTRACT_HASH_A } } });
+  const result = await preflightTestnetNativeTransfer({
+    connector: connectedTestnetConnector(), recipient: "alice.testnet", amountYocto: "1", context: {}, fetchImpl,
+    adapterRunner: runWithTestPolicy, policyAdapterRunner: runWithTestPolicyOnly,
+  });
+  assert.equal(result.status, "BLOCKED");
+  assert.equal(result.recipientCodeCheck.status, "CHANGED");
+  assert.equal(result.guard.risk.risk_score, 55);
+  const explicitFalse = await preflightTestnetNativeTransfer({
+    connector: connectedTestnetConnector(), recipient: "alice.testnet", amountYocto: "1", context: {}, fetchImpl,
+    adapterRunner: runWithTestPolicy, policyAdapterRunner: runWithTestPolicyOnly, requireCodeIntegrity: false,
+  });
+  assert.equal(explicitFalse.status, "BLOCKED", "false must not disable an existing operator integrity policy");
+});
+
+test("native-transfer exception cannot admit contract calls, additional actions, or caller policy overrides", async () => {
+  for (const context of [
+    { method_name: "withdraw" }, { actions: [{ type: "FunctionCall" }] }, { requireCodeIntegrity: false },
+  ]) {
+    let rpcCalls = 0;
+    const walletCalls = {};
+    const result = await runPreflight({
+      context, walletCalls, requireCodeIntegrity: false,
+      fetchImpl: async () => { rpcCalls += 1; throw new Error("must not run"); },
+    });
+    assert.equal(result.status, "NEEDS_REVIEW");
+    assert.equal(result.preliminaryPolicy.status, "INVALID_INPUT");
+    assert.equal(rpcCalls, 0);
+    assert.equal(walletCalls.wallet || 0, 0);
+    assertNoSigningOrSending(walletCalls);
+  }
 });
 
 const validAliceBaselineEntry = {
@@ -543,7 +603,7 @@ test("invalid risk-context values stop during shape validation before wallet or 
   assert.equal(rpcCalls, 0);
 });
 
-test("policy ALLOW permits read-only checks, then missing history remains a final WARN without fabricated values", async () => {
+test("policy ALLOW permits read-only checks, then unknown history adds no points or fabricated facts", async () => {
   const { calls: rpcCalls, fetchImpl } = rpcFetchStub();
   const riskRequests = [];
   const policyRequests = [];
@@ -559,12 +619,13 @@ test("policy ALLOW permits read-only checks, then missing history remains a fina
       return runWithTestPolicy(serializedRequest);
     },
   });
-  assert.equal(result.status, "NEEDS_REVIEW");
-  assert.equal(result.guard.decision, "WARN");
-  assert.deepEqual(result.guard.risk.reasons, [
-    "Account is less than 7 days old",
-    "No previous interaction with recipient",
-  ]);
+  assert.equal(result.status, "PREPARED_NOT_SUBMITTED");
+  assert.equal(result.guard.decision, "ALLOW");
+  assert.equal(result.guard.risk.risk_score, 0);
+  assert.deepEqual(result.guard.risk.reasons, []);
+  for (const field of ["account_age_days", "previous_interactions"]) {
+    assert.deepEqual(result.guard.risk.context[field], { status: "UNKNOWN", value: null });
+  }
   assert.equal(Object.hasOwn(policyRequests[0].intent.transaction, "account_age_days"), false);
   assert.equal(Object.hasOwn(policyRequests[0].intent.transaction, "previous_interactions"), false);
   assert.equal(Object.hasOwn(riskRequests[0].intent.transaction, "account_age_days"), false);
@@ -584,7 +645,7 @@ test("records policy allow, both read-only account checks, and final WARN in ord
   const walletCalls = {};
   let policyResponse;
   const result = await runPreflight({
-    context: {},
+    context: { account_age_days: 0, previous_interactions: 0 },
     fetchImpl,
     walletCalls,
     policyAdapterRunner(serializedRequest) {

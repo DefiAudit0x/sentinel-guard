@@ -7,6 +7,7 @@ import {
   mountLocalUI,
 } from "../ui/main.mjs";
 import {
+  summarizeRiskContext,
   TESTNET_SELF_TRANSFER_ACCOUNT,
   TESTNET_SELF_TRANSFER_AMOUNT_YOCTO,
 } from "../ui/self_transfer.mjs";
@@ -21,6 +22,13 @@ function deferred() {
     reject = rejectPromise;
   });
   return { promise, resolve, reject };
+}
+
+function meteorActionError(endTags, message) {
+  const error = new Error(message);
+  error.name = "MeteorActionError";
+  error._reason = { message, endTags };
+  return error;
 }
 
 function canonicalJson(value) {
@@ -48,6 +56,10 @@ async function makeSelfTransferResult({
     transaction: {
       recipient: TESTNET_SELF_TRANSFER_ACCOUNT,
       amount_yocto: TESTNET_SELF_TRANSFER_AMOUNT_YOCTO,
+      recipient_code_check: {
+        status: "NOT_APPLICABLE", network: "testnet", accountId: TESTNET_SELF_TRANSFER_ACCOUNT,
+        codeHash: "1".repeat(32), baselineHash: null,
+      },
       ...context,
     },
   };
@@ -58,11 +70,13 @@ async function makeSelfTransferResult({
     status: "PREPARED_NOT_SUBMITTED",
     submitted: false,
     intent,
+    recipientCodeCheck: intent.transaction.recipient_code_check,
     guard: {
       request_id: requestId,
       intent_hash: await hashIntent(intent),
       status: "COMPLETED",
       decision: "ALLOW",
+      risk: { context: summarizeRiskContext(context) },
       ...suppliedGuard,
     },
     account: {
@@ -88,6 +102,7 @@ async function makeSelfTransferApp({
   monotonicClockImpl,
   jsonError,
   walletError,
+  walletResult = { transaction: "mock-only" },
   fetchImpl: customFetchImpl,
 } = {}) {
   const initialWallNow = now;
@@ -120,7 +135,7 @@ async function makeSelfTransferApp({
     calls.signingOptions = options;
     options.onWalletPromptStarted?.();
     if (walletError) throw walletError;
-    return { transaction: "mock-only" };
+    return walletResult;
   };
   const connector = makeConnector(calls, wallet);
   connector.network = network;
@@ -203,6 +218,7 @@ function makeDocument() {
     "#amount", "#previous-interactions", "#account-age-days", "#run-preflight",
     "#result-card", "#result-status", "#result-details", "#prepare-self-transfer",
     "#self-transfer-status", "#transfer-review", "#review-status", "#review-details",
+    "#transaction-reference",
     "#sign-self-transfer", "#cancel-self-transfer",
   ];
   const elements = new Map(ids.map((id) => [id, new FakeElement()]));
@@ -711,6 +727,8 @@ test("leaves unknown risk context out instead of inventing history", async () =>
   const displayed = JSON.parse(document.elements.get("#result-details").textContent);
   assert.equal(displayed.accountRead, false);
   assert.match(displayed.network, /lookup not performed/);
+  assert.deepEqual(displayed.riskContext.account_age_days, { status: "UNKNOWN", value: null });
+  assert.deepEqual(displayed.riskContext.previous_interactions, { status: "UNKNOWN", value: null });
   assert.equal(calls.signAndSendTransaction + calls.signAndSendTransactions + calls.signTransaction, 0);
 });
 
@@ -794,6 +812,25 @@ test("fixed self-transfer requires a separate click and sends the same frozen ex
   await app.document.elements.get("#sign-self-transfer").emit("click");
   assert.equal(app.calls.signAndSendTransaction, 1, "one guard request can reach the mock signer at most once");
 });
+
+for (const field of ["account_age_days", "previous_interactions"]) {
+  for (const [value, status] of [[undefined, "UNKNOWN"], [0, "PROVIDED_ZERO"], [100, "PROVIDED_NONZERO"]]) {
+    test(`review displays ${field} as ${status} without asserting independent verification`, async () => {
+      const context = value === undefined ? {} : { [field]: value };
+      const app = await makeSelfTransferApp({ result: await makeSelfTransferResult({ context }) });
+      app.document.elements.get("#account-age-days").value = context.account_age_days?.toString() ?? "";
+      app.document.elements.get("#previous-interactions").value = context.previous_interactions?.toString() ?? "";
+      await app.document.elements.get("#prepare-self-transfer").emit("click");
+      assert.equal(app.document.elements.get("#transfer-review").hidden, false);
+      const shown = JSON.parse(app.document.elements.get("#review-details").textContent);
+      assert.deepEqual(shown.riskContext[field], { status, value: value ?? null });
+      assert.match(shown.contextNote, /not independently verified/);
+      assert.equal(shown.recipientCodeCheck.status, "NOT_APPLICABLE");
+      assert.equal(app.calls.signAndSendTransaction, 0);
+      await app.document.elements.get("#cancel-self-transfer").emit("click");
+    });
+  }
+}
 
 test("hiding and resuming the page invalidates the visible review and does not restore it", async () => {
   const app = await makeSelfTransferApp({ result: await makeSelfTransferResult() });
@@ -1011,6 +1048,80 @@ test("fixed self-transfer review fails closed when a monotonic clock is unavaila
   assert.equal(app.calls.signAndSendTransaction, 0);
 });
 
+test("wallet resolution is not success until independent Testnet RPC verifies the exact finalized transfer", async () => {
+  const transactionHash = "1".repeat(32);
+  const result = await makeSelfTransferResult();
+  const walletResult = [{
+    final_execution_status: "EXECUTED_OPTIMISTIC",
+    transaction: {
+      hash: transactionHash,
+      signer_id: TESTNET_SELF_TRANSFER_ACCOUNT,
+      receiver_id: TESTNET_SELF_TRANSFER_ACCOUNT,
+      actions: [{ Transfer: { deposit: TESTNET_SELF_TRANSFER_AMOUNT_YOCTO } }],
+    },
+    transaction_outcome: { id: transactionHash },
+  }];
+  const rpcCalls = [];
+  const app = await makeSelfTransferApp({
+    result,
+    walletResult,
+    fetchImpl: async (url, options) => {
+      if (url === "/api/preflight") return { ok: true, async json() { return result; } };
+      rpcCalls.push({ url, request: JSON.parse(options.body) });
+      return {
+        ok: true,
+        async json() {
+          return {
+            jsonrpc: "2.0",
+            id: "sentinel-guard-transaction-verification",
+            result: {
+              final_execution_status: "FINAL",
+              transaction: {
+                hash: transactionHash,
+                signer_id: TESTNET_SELF_TRANSFER_ACCOUNT,
+                receiver_id: TESTNET_SELF_TRANSFER_ACCOUNT,
+                actions: [{ Transfer: { deposit: TESTNET_SELF_TRANSFER_AMOUNT_YOCTO } }],
+              },
+              transaction_outcome: { id: transactionHash },
+              status: { SuccessValue: "" },
+            },
+          };
+        },
+      };
+    },
+  });
+  await app.document.elements.get("#prepare-self-transfer").emit("click");
+  assert.doesNotMatch(app.document.elements.get("#review-status").textContent, /VERIFIED/);
+
+  await app.document.elements.get("#sign-self-transfer").emit("click");
+
+  assert.equal(rpcCalls.length, 1);
+  assert.equal(rpcCalls[0].url, "https://rpc.testnet.near.org");
+  assert.deepEqual(rpcCalls[0].request.params, {
+    tx_hash: transactionHash,
+    sender_account_id: TESTNET_SELF_TRANSFER_ACCOUNT,
+    wait_until: "FINAL",
+  });
+  assert.match(app.document.elements.get("#review-status").textContent, /^VERIFIED/);
+  assert.equal(app.document.elements.get("#transaction-reference").hidden, false);
+  assert.equal(app.document.elements.get("#transaction-reference").href,
+    `https://explorer.testnet.near.org/transactions/${transactionHash}`);
+  assert.equal(app.document.elements.get("#prepare-self-transfer").disabled, true);
+});
+
+test("wallet resolution without a usable transaction hash remains UNKNOWN and locked", async () => {
+  const app = await makeSelfTransferApp({
+    result: await makeSelfTransferResult(),
+    walletResult: [{ transaction: { hash: "bad" } }],
+  });
+  await app.document.elements.get("#prepare-self-transfer").emit("click");
+  await app.document.elements.get("#sign-self-transfer").emit("click");
+  assert.match(app.document.elements.get("#review-status").textContent, /^UNKNOWN/);
+  assert.equal(app.document.elements.get("#transaction-reference").hidden, true);
+  assert.equal(app.calls.requests.length, 1, "missing hash must not trigger an RPC request");
+  assert.equal(app.document.elements.get("#prepare-self-transfer").disabled, true);
+});
+
 test("fixed self-transfer WARN and BLOCK decisions never show signing approval or call the wallet", async () => {
   for (const decision of ["WARN", "BLOCK"]) {
     const result = await makeSelfTransferResult({ guard: { decision } });
@@ -1152,16 +1263,40 @@ test("page blur during a pending wallet prompt is not shown as cancellation and 
   assert.match(app.document.elements.get("#review-status").textContent, /locked for this page session/i);
 });
 
-test("a wallet-reported rejection is attempted once and is not retried automatically", async () => {
+test("an explicit Meteor USER_CANCELLED rejection is REJECTED and remains locked", async () => {
   const app = await makeSelfTransferApp({
     result: await makeSelfTransferResult(),
-    walletError: new Error("User rejected the request"),
+    walletError: meteorActionError(["USER_CANCELLED"], "User cancelled the action"),
   });
   await app.document.elements.get("#prepare-self-transfer").emit("click");
   await app.document.elements.get("#sign-self-transfer").emit("click");
   await app.document.elements.get("#sign-self-transfer").emit("click");
   assert.equal(app.calls.signAndSendTransaction, 1);
-  assert.match(app.document.elements.get("#review-status").textContent, /outcome may be unknown/i);
+  assert.match(app.document.elements.get("#review-status").textContent, /^REJECTED/);
+  assert.equal(app.document.elements.get("#prepare-self-transfer").disabled, true);
+});
+
+test("an unclassified wallet error remains UNKNOWN and is not retried", async () => {
+  const app = await makeSelfTransferApp({
+    result: await makeSelfTransferResult(),
+    walletError: new Error("Wallet request lost its response"),
+  });
+  await app.document.elements.get("#prepare-self-transfer").emit("click");
+  await app.document.elements.get("#sign-self-transfer").emit("click");
+  await app.document.elements.get("#sign-self-transfer").emit("click");
+  assert.equal(app.calls.signAndSendTransaction, 1);
+  assert.match(app.document.elements.get("#review-status").textContent, /^UNKNOWN/);
+  assert.equal(app.document.elements.get("#prepare-self-transfer").disabled, true);
+});
+
+test("closing the wallet without a USER_CANCELLED signal remains UNKNOWN", async () => {
+  const app = await makeSelfTransferApp({
+    result: await makeSelfTransferResult(),
+    walletError: meteorActionError(["INCOMPLETE_ACTION", "WINDOW_CLOSED"], "User closed the window"),
+  });
+  await app.document.elements.get("#prepare-self-transfer").emit("click");
+  await app.document.elements.get("#sign-self-transfer").emit("click");
+  assert.match(app.document.elements.get("#review-status").textContent, /^UNKNOWN/);
   assert.equal(app.document.elements.get("#prepare-self-transfer").disabled, true);
 });
 

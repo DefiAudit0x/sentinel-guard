@@ -65,21 +65,22 @@ def test_safe_numeric_signal_boundaries_do_not_add_risk(field, value):
     assert "No previous interaction with recipient" not in result.reasons
 
 
-def test_missing_optional_context_fields_use_documented_defaults():
+def test_missing_optional_context_fields_remain_unknown_without_points():
     result = analyze_transaction({
         "recipient": "alice.near",
         "amount_yocto": 5 * YOCTO_PER_NEAR,
     })
 
-    assert result.decision == RiskDecision.WARN
-    assert result.risk_score == 25
-    assert result.reasons == (
-        "Account is less than 7 days old",
-        "No previous interaction with recipient",
-    )
+    assert result.decision == RiskDecision.ALLOW
+    assert result.risk_score == 0
+    assert result.reasons == ()
+    assert result.context.account_age_days.status == "UNKNOWN"
+    assert result.context.account_age_days.value is None
+    assert result.context.previous_interactions.status == "UNKNOWN"
+    assert result.context.previous_interactions.value is None
 
 
-def test_missing_context_fields_match_explicit_zero_values():
+def test_missing_context_fields_are_distinct_from_established_zero_values():
     missing_context = {
         "recipient": "alice.near",
         "amount_yocto": 5 * YOCTO_PER_NEAR,
@@ -100,10 +101,31 @@ def test_missing_context_fields_match_explicit_zero_values():
         "Account is less than 7 days old",
         "No previous interaction with recipient",
     )
-    assert missing_result.decision == explicit_zero_result.decision == RiskDecision.WARN
-    assert missing_result.risk_score == explicit_zero_result.risk_score == 25
-    assert missing_result.reasons == explicit_zero_result.reasons == expected_reasons
-    assert missing_result == explicit_zero_result
+    assert missing_result.decision == RiskDecision.ALLOW
+    assert missing_result.risk_score == 0
+    assert missing_result.reasons == ()
+    assert explicit_zero_result.decision == RiskDecision.WARN
+    assert explicit_zero_result.risk_score == 25
+    assert explicit_zero_result.reasons == expected_reasons
+    assert explicit_zero_result.context.account_age_days.status == "PROVIDED_ZERO"
+    assert explicit_zero_result.context.previous_interactions.status == "PROVIDED_ZERO"
+    assert missing_result != explicit_zero_result
+
+
+@pytest.mark.parametrize("field", ["account_age_days", "previous_interactions"])
+@pytest.mark.parametrize("value,status", [
+    (None, "UNKNOWN"), (0, "PROVIDED_ZERO"), (100, "PROVIDED_NONZERO"),
+])
+def test_history_unknown_zero_and_nonzero_are_explicit(field, value, status):
+    transaction = {"recipient": "alice.near", "amount_yocto": 1}
+    if value is not None:
+        transaction[field] = value
+    result = analyze_transaction(transaction)
+    observed = getattr(result.context, field)
+    assert observed.status == status
+    assert observed.value == value
+    expected_points = (15 if field == "account_age_days" else 10) if value == 0 else 0
+    assert result.risk_score == expected_points
 
 
 def test_zero_previous_interactions_adds_only_ten_risk_points():

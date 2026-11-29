@@ -64,6 +64,11 @@ function responseFor(request, overrides = {}) {
     risk_score: 0,
     reasons: [],
     error: null,
+    context: Object.fromEntries(["account_age_days", "previous_interactions"].map((field) => [field,
+      Object.hasOwn(request.intent.transaction, field)
+        ? { status: request.intent.transaction[field] === 0 ? "PROVIDED_ZERO" : "PROVIDED_NONZERO", value: request.intent.transaction[field] }
+        : { status: "UNKNOWN", value: null },
+    ])),
   };
   return {
     request_id: request.request_id,
@@ -192,6 +197,7 @@ const negativeResponses = [
     response.risk.risk_score = null;
     response.risk.reasons = [];
     response.risk.error = null;
+    response.risk.context = null;
     response.reasons = ["unsupported action"];
   }],
   ["ERROR", (response) => {
@@ -234,6 +240,22 @@ test("mock signer is called exactly once for same-request COMPLETED ALLOW", () =
   assert.equal(result.response.decision, "ALLOW");
   assert.equal(signerCalls, 1);
   assert.equal(result.mockSignature, "MOCK-ONLY");
+});
+
+test("risk metadata cannot relabel unknown history as established zero or nonzero", () => {
+  for (const field of ["account_age_days", "previous_interactions"]) {
+    const request = makeRequest();
+    delete request.intent.transaction[field];
+    for (const value of [0, 100]) {
+      const response = responseFor(request);
+      response.risk.context[field] = {
+        status: value === 0 ? "PROVIDED_ZERO" : "PROVIDED_NONZERO", value,
+      };
+      const { result, signerCalls } = invokeWith(response, request);
+      assert.match(result.error, /schema or request-identity/);
+      assert.equal(signerCalls, 0);
+    }
+  }
 });
 
 test("mock signer accepts a consistent benign 15-point ALLOW exactly once", () => {

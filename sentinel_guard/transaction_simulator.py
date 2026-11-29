@@ -14,7 +14,7 @@ from types import MappingProxyType
 from typing import Any
 
 from .policy_engine import PolicyDecision
-from .risk_analyzer import RiskDecision, RiskResult, analyze_transaction
+from .risk_analyzer import RiskContext, RiskDecision, RiskResult, analyze_transaction
 
 
 class SimulationDecision(str, Enum):
@@ -58,6 +58,7 @@ class RiskEvaluation:
     risk_score: int | None = None
     reasons: tuple[str, ...] = ()
     error: str | None = None
+    context: RiskContext | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,6 +95,12 @@ def _validate_wrapper(
         errors.append("transaction must be a dictionary")
     elif any(not isinstance(key, str) for key in transaction):
         errors.append("transaction keys must be strings")
+    elif (
+        isinstance(transaction.get("recipient_code_check"), dict)
+        and transaction["recipient_code_check"].get("status") == "NOT_APPLICABLE"
+        and action != "transfer"
+    ):
+        errors.append("code integrity is not applicable only for a native transfer")
 
     if (
         isinstance(transaction, dict)
@@ -182,11 +189,14 @@ def _evaluate_risk(transaction: Mapping[str, Any]) -> RiskEvaluation:
             raise TypeError("risk reasons must not be empty or whitespace-only")
         if result.decision in (RiskDecision.WARN, RiskDecision.BLOCK) and not result.reasons:
             raise TypeError("WARN and BLOCK risk decisions require at least one reason")
+        if not isinstance(result.context, RiskContext):
+            raise TypeError("risk context must be a RiskContext")
         return RiskEvaluation(
             status=EvaluationStatus.EVALUATED,
             decision=result.decision,
             risk_score=result.risk_score,
             reasons=result.reasons,
+            context=result.context,
         )
     except Exception as error:
         return RiskEvaluation(

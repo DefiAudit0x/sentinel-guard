@@ -1,6 +1,7 @@
 "use strict";
 
 const assert = require("node:assert/strict");
+const { createHash } = require("node:crypto");
 const fs = require("node:fs");
 const http = require("node:http");
 const os = require("node:os");
@@ -155,7 +156,7 @@ test("server preflight uses only a synthetic read-only account connector and moc
   }));
 });
 
-test("clean Quick Start without a code-hash baseline returns UNKNOWN before wallet or RPC access", async () => {
+test("an explicit host code-integrity requirement still stops without a baseline before RPC", async () => {
   const previousBaseline = process.env[CODE_HASH_BASELINES_ENV_VAR];
   delete process.env[CODE_HASH_BASELINES_ENV_VAR];
   let walletCalls = 0;
@@ -167,7 +168,7 @@ test("clean Quick Start without a code-hash baseline returns UNKNOWN before wall
       walletCalls += 1;
       return originalWallet();
     };
-    return preflightTestnetNativeTransfer(options);
+    return preflightTestnetNativeTransfer({ ...options, requireCodeIntegrity: true });
   };
   const adapterRunner = (serialized) => {
     riskCalls += 1;
@@ -207,7 +208,7 @@ test("clean Quick Start without a code-hash baseline returns UNKNOWN before wall
   }
 });
 
-test("blank context remains a final warning after policy-only gate and read-only account checks", async () => {
+test("blank context stays UNKNOWN without history points after the read-only checks", async () => {
   const { calls: rpcCalls, fetchImpl } = rpcFetchStub();
   const adapterRunner = (serialized) => runPythonAdapter(serialized, undefined, testPolicyPath);
   const policyAdapterRunner = (serialized) => runPythonPolicyAdapter(serialized, undefined, testPolicyPath);
@@ -229,8 +230,11 @@ test("blank context remains a final warning after policy-only gate and read-only
     const response = await postIntent(base, validRequest({ context: {} }));
     assert.equal(response.status, 200);
     const result = await response.json();
-    assert.equal(result.status, "NEEDS_REVIEW");
-    assert.equal(result.guard.decision, "WARN");
+    assert.equal(result.status, "PREPARED_NOT_SUBMITTED");
+    assert.equal(result.guard.decision, "ALLOW");
+    assert.equal(result.guard.risk.risk_score, 0);
+    assert.deepEqual(result.guard.risk.context.account_age_days, { status: "UNKNOWN", value: null });
+    assert.deepEqual(result.guard.risk.context.previous_interactions, { status: "UNKNOWN", value: null });
     assert.equal(result.account.accountId, FIXED_RECIPIENT);
     assert.equal(Object.hasOwn(policyRequests[0].intent.transaction, "account_age_days"), false);
     assert.equal(Object.hasOwn(policyRequests[0].intent.transaction, "previous_interactions"), false);
@@ -239,6 +243,149 @@ test("blank context remains a final warning after policy-only gate and read-only
     assert.equal(result.submitted, false);
     assert.deepEqual(rpcCalls.map(({ method }) => method), ["status", "query", "status", "query"]);
   }));
+});
+
+function canonicalJson(value) {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(",")}}`;
+}
+
+function freezeRecursively(value) {
+  if (value && typeof value === "object") {
+    Object.freeze(value);
+    for (const child of Object.values(value)) freezeRecursively(child);
+  }
+  return value;
+}
+
+async function realPreflightReview(requireCodeIntegrity = false) {
+  const { createSelfTransferReview, TESTNET_SELF_TRANSFER_AMOUNT_YOCTO } = await import("../ui/self_transfer.mjs");
+  const { fetchImpl } = rpcFetchStub();
+  let evaluatedIntent;
+  let result;
+  const priorBaseline = process.env[CODE_HASH_BASELINES_ENV_VAR];
+  if (!requireCodeIntegrity) delete process.env[CODE_HASH_BASELINES_ENV_VAR];
+  try {
+    await withServer({
+      preflight: (options) => preflightTestnetNativeTransfer({ ...options, requireCodeIntegrity }),
+      adapterRunner: (serialized) => {
+        evaluatedIntent = JSON.parse(serialized).intent;
+        return runPythonAdapter(serialized, undefined, testPolicyPath);
+      },
+      policyAdapterRunner: (serialized) => runPythonPolicyAdapter(serialized, undefined, testPolicyPath),
+      fetchImpl,
+    }, async (base) => {
+      const response = await postIntent(base, validRequest({ context: {}, amountYocto: TESTNET_SELF_TRANSFER_AMOUNT_YOCTO }));
+      result = await response.json();
+    });
+  } finally {
+    if (priorBaseline === undefined) delete process.env[CODE_HASH_BASELINES_ENV_VAR];
+    else process.env[CODE_HASH_BASELINES_ENV_VAR] = priorBaseline;
+  }
+  assert.equal(result.status, "PREPARED_NOT_SUBMITTED");
+  const options = { result, context: {}, senderAccountId: FIXED_RECIPIENT, now: 1_800_000_000_000,
+    clock: () => 1_800_000_000_000, monotonicClock: () => 0 };
+  const review = await createSelfTransferReview(options);
+  return { result, review, options, evaluatedIntent };
+}
+
+test("real Python guard, HTTP response, browser review and final verification bind the same canonical intent", async () => {
+  const { verifySelfTransferOutcome } = await import("../ui/transaction_verification.mjs");
+  const { assertSelfTransferSigningBoundary } = await import("../ui/self_transfer.mjs");
+  for (const strict of [false, true]) {
+    await withRecipientBaseline(FIXED_RECIPIENT, async () => {
+      const { result, review, evaluatedIntent } = await realPreflightReview(strict);
+      assert.deepEqual(result.intent, evaluatedIntent);
+      assert.equal(result.guard.intent_hash, createHash("sha256").update(canonicalJson(result.intent)).digest("hex"));
+      assert.equal(review.intentHash, result.guard.intent_hash);
+      assert.deepEqual(review.guardedIntent, result.intent);
+      assert.equal(result.recipientCodeCheck.status, strict ? "MATCHED" : "NOT_APPLICABLE");
+      let signingCalls = 0;
+      await assertSelfTransferSigningBoundary({
+        connector: { network: "testnet" },
+        wallet: { getAccounts: async () => [{ accountId: FIXED_RECIPIENT }],
+          signAndSendTransaction() { signingCalls += 1; throw new Error("must never sign"); } },
+        selectedAccountId: FIXED_RECIPIENT, review,
+        clock: () => 1_800_000_000_001, monotonicClock: () => 1,
+      });
+      assert.equal(signingCalls, 0);
+      const hash = "1".repeat(32);
+      const execution = {
+        final_execution_status: "FINAL", status: { SuccessValue: "" },
+        transaction: { hash, signer_id: FIXED_RECIPIENT, receiver_id: FIXED_RECIPIENT,
+          actions: [{ Transfer: { deposit: review.guardedIntent.transaction.amount_yocto } }] },
+        transaction_outcome: { id: hash },
+      };
+      const verification = await verifySelfTransferOutcome({
+        review, walletResult: [execution],
+        fetchImpl: async (_url, init) => ({ ok: true, json: async () => ({
+          jsonrpc: "2.0", id: JSON.parse(init.body).id, result: execution,
+        }) }),
+      });
+      assert.equal(verification.state, "VERIFIED");
+    });
+  }
+});
+
+test("modified parameters, context, and derived security signals fail browser review with the original guard hash", async () => {
+  const { createSelfTransferReview } = await import("../ui/self_transfer.mjs");
+  const { options } = await realPreflightReview();
+  for (const alter of [
+    (intent) => { intent.transaction.amount_yocto = "1"; },
+    (intent) => { intent.transaction.recipient = "other.testnet"; },
+    (intent) => { intent.action = "function_call"; },
+    (intent) => { intent.resource = "other.testnet"; },
+    (intent) => { intent.transaction.account_age_days = 100; },
+    (intent) => { intent.transaction.recipient_code_changed = false; },
+    (intent) => { intent.transaction.recipient_code_check.codeHash = "1".repeat(31) + "2"; },
+    (intent) => { const check = intent.transaction.recipient_code_check; check.status = "MATCHED"; check.baselineHash = check.codeHash; },
+  ]) {
+    const changed = structuredClone(options.result);
+    alter(changed.intent);
+    changed.recipientCodeCheck = changed.intent.transaction.recipient_code_check;
+    await assert.rejects(createSelfTransferReview({ ...options, result: changed }));
+  }
+});
+
+test("review rejects contradictory or adverse code checks even with a recomputed intent hash", async () => {
+  const { createSelfTransferReview } = await import("../ui/self_transfer.mjs");
+  const { options } = await realPreflightReview();
+  for (const change of [
+    { status: "CHANGED", baselineHash: "1".repeat(31) + "2" },
+    { status: "MATCHED", baselineHash: "1".repeat(31) + "2" },
+    { status: "NOT_APPLICABLE", baselineHash: EMPTY_CODE_HASH },
+  ]) {
+    const altered = structuredClone(options.result);
+    Object.assign(altered.intent.transaction.recipient_code_check, change);
+    altered.recipientCodeCheck = altered.intent.transaction.recipient_code_check;
+    altered.guard.intent_hash = createHash("sha256").update(canonicalJson(altered.intent)).digest("hex");
+    await assert.rejects(createSelfTransferReview({ ...options, result: altered }), /code check does not permit/);
+  }
+});
+
+test("a rehashed derived signal cannot escape the original review binding at signing or outcome verification", async () => {
+  const { assertSelfTransferSigningBoundary } = await import("../ui/self_transfer.mjs");
+  const { verifySelfTransferOutcome } = await import("../ui/transaction_verification.mjs");
+  const { review } = await realPreflightReview();
+  const changed = structuredClone(review);
+  changed.guardedIntent.transaction.recipient_code_check.codeHash = "1".repeat(31) + "2";
+  changed.intentHash = createHash("sha256").update(canonicalJson(changed.guardedIntent)).digest("hex");
+  freezeRecursively(changed);
+  let touched = 0;
+  await assert.rejects(assertSelfTransferSigningBoundary({
+    connector: { network: "testnet" }, wallet: {
+      async getAccounts() { touched += 1; return [{ accountId: FIXED_RECIPIENT }]; },
+      signAndSendTransaction() { touched += 1; throw new Error("must never sign"); },
+    },
+    selectedAccountId: FIXED_RECIPIENT, review: changed,
+    clock: () => 1_800_000_000_001, monotonicClock: () => 1,
+  }), /binding changed/);
+  const verified = await verifySelfTransferOutcome({
+    review: changed, walletResult: [], fetchImpl: async () => { touched += 1; throw new Error("must not fetch"); },
+  });
+  assert.equal(verified.state, "NEEDS_REVIEW");
+  assert.equal(touched, 0);
 });
 
 test("rejects cross-origin requests and never serves files outside the UI asset allow-list", async () => {

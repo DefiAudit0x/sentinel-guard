@@ -200,7 +200,20 @@ function isStringOrNull(value) {
   return value === null || typeof value === "string";
 }
 
-function validateResponse(response, requestId, intentHash) {
+function validateRiskContext(context, transaction) {
+  const fields = ["account_age_days", "previous_interactions"];
+  if (!exactKeys(context, fields)) return false;
+  return fields.every((field) => {
+    const item = context[field];
+    if (!exactKeys(item, ["status", "value"])) return false;
+    if (!Object.hasOwn(transaction, field)) return item.status === "UNKNOWN" && item.value === null;
+    const value = transaction[field];
+    return Number.isSafeInteger(value) && value >= 0 && item.value === value
+      && item.status === (value === 0 ? "PROVIDED_ZERO" : "PROVIDED_NONZERO");
+  });
+}
+
+function validateResponse(response, requestId, intentHash, transaction) {
   if (!exactKeys(response, ["request_id", "intent_hash", "status", "decision", "policy", "risk", "reasons"])) {
     return false;
   }
@@ -218,7 +231,7 @@ function validateResponse(response, requestId, intentHash) {
   if (policy.error_stage !== null && !["LOOKUP", "CONTRACT", "CALL"].includes(policy.error_stage)) return false;
 
   const risk = response.risk;
-  if (!exactKeys(risk, ["status", "decision", "risk_score", "reasons", "error"])) return false;
+  if (!exactKeys(risk, ["status", "decision", "risk_score", "reasons", "error", "context"])) return false;
   if (!["EVALUATED", "ERROR", "NOT_EVALUATED"].includes(risk.status)) return false;
   if (risk.decision !== null && !["ALLOW", "WARN", "BLOCK"].includes(risk.decision)) return false;
   if (risk.risk_score !== null && (!Number.isInteger(risk.risk_score) || risk.risk_score < 0 || risk.risk_score > 100)) return false;
@@ -238,6 +251,7 @@ function validateResponse(response, requestId, intentHash) {
   }
 
   if (risk.status === "EVALUATED") {
+    if (!validateRiskContext(risk.context, transaction)) return false;
     if (risk.decision === null || risk.risk_score === null || risk.error !== null) return false;
     const scoreMatchesDecision = risk.decision === "ALLOW" ? risk.risk_score < 20
       : risk.decision === "WARN" ? risk.risk_score >= 20 && risk.risk_score < 50
@@ -245,10 +259,11 @@ function validateResponse(response, requestId, intentHash) {
     if (!scoreMatchesDecision) return false;
     if (risk.decision !== "ALLOW" && risk.reasons.length === 0) return false;
   } else if (risk.status === "ERROR") {
+    if (risk.context !== null) return false;
     if (risk.decision !== null || risk.risk_score !== null || risk.reasons.length !== 0) return false;
     if (typeof risk.error !== "string" || !risk.error.trim()) return false;
   } else if (risk.decision !== null || risk.risk_score !== null || risk.reasons.length !== 0
-      || risk.error !== null) {
+       || risk.error !== null || risk.context !== null) {
     return false;
   }
 
@@ -365,7 +380,7 @@ function evaluateRequest(request, adapterRunner) {
     const intentHash = createHash("sha256").update(canonicalJson(safeRequest.intent), "utf8").digest("hex");
     freezeRecursively(safeRequest.intent);
     const response = adapterRunner(serializedRequest);
-    if (!validateResponse(response, safeRequest.request_id, intentHash)) {
+    if (!validateResponse(response, safeRequest.request_id, intentHash, safeRequest.intent.transaction)) {
       throw new Error("Python adapter response failed schema or request-identity validation");
     }
     return { safeRequest, response, error: null };

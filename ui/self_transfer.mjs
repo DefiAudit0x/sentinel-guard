@@ -9,6 +9,7 @@ const DECIMAL_PATTERN = /^(?:0|[1-9][0-9]{0,79})$/;
 const REQUEST_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const HASH_PATTERN = /^[0-9a-f]{64}$/;
 const CONTEXT_FIELDS = new Set(["previous_interactions", "account_age_days"]);
+const BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
 function isPlainObject(value) {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
@@ -80,6 +81,40 @@ function validateContext(context) {
   return copy;
 }
 
+export function summarizeRiskContext(context) {
+  const values = validateContext(context);
+  return Object.fromEntries([...CONTEXT_FIELDS].map((field) => [field,
+    Object.hasOwn(values, field)
+      ? { status: values[field] === 0 ? "PROVIDED_ZERO" : "PROVIDED_NONZERO", value: values[field] }
+      : { status: "UNKNOWN", value: null },
+  ]));
+}
+
+function isCodeHash(value) {
+  if (typeof value !== "string" || value.length < 1 || value.length > 44) return false;
+  let decoded = 0n;
+  for (const character of value) {
+    const digit = BASE58.indexOf(character);
+    if (digit < 0) return false;
+    decoded = decoded * 58n + BigInt(digit);
+  }
+  const leadingZeroes = value.match(/^1*/)[0].length;
+  const hex = decoded === 0n ? "" : decoded.toString(16);
+  return leadingZeroes + Math.ceil(hex.length / 2) === 32;
+}
+
+function validateCodeCheck(check) {
+  if (!exactKeys(check, ["status", "network", "accountId", "codeHash", "baselineHash"])
+    || check.network !== NETWORK || check.accountId !== TESTNET_SELF_TRANSFER_ACCOUNT
+    || !isCodeHash(check.codeHash)) {
+    throw new Error("Guarded recipient code check is invalid.");
+  }
+  if (check.status === "NOT_APPLICABLE" && check.baselineHash === null) return;
+  if (check.status === "MATCHED" && isCodeHash(check.baselineHash)
+    && check.codeHash === check.baselineHash) return;
+  throw new Error("Guarded recipient code check does not permit this review.");
+}
+
 function validateGuardedIntent(intent, context) {
   if (!exactKeys(intent, ["action", "resource", "transaction"])
     || intent.action !== "transfer"
@@ -88,7 +123,7 @@ function validateGuardedIntent(intent, context) {
     throw new Error("Guarded result does not describe the exact testnet self-transfer.");
   }
   const transaction = intent.transaction;
-  const expectedKeys = ["recipient", "amount_yocto", ...Object.keys(context)];
+  const expectedKeys = ["recipient", "amount_yocto", "recipient_code_check", ...Object.keys(context)];
   if (Object.keys(transaction).length !== expectedKeys.length
     || !expectedKeys.every((key) => Object.hasOwn(transaction, key))) {
     throw new Error("Guarded transaction fields differ from the submitted intent.");
@@ -100,6 +135,7 @@ function validateGuardedIntent(intent, context) {
   for (const [key, value] of Object.entries(context)) {
     if (transaction[key] !== value) throw new Error("Guarded risk context differs from the reviewed request.");
   }
+  validateCodeCheck(transaction.recipient_code_check);
 }
 
 function bindingMaterial(requestId, intentHash, expiresAt, monotonicCreatedAt, monotonicExpiresAt, signingParams) {
@@ -187,6 +223,12 @@ export async function createSelfTransferReview({
 
   const guardedIntent = freezeRecursively(clonePlainJson(result.intent, "Guarded intent"));
   validateGuardedIntent(guardedIntent, contextSnapshot);
+  if (canonicalJson(result.recipientCodeCheck) !== canonicalJson(guardedIntent.transaction.recipient_code_check)) {
+    throw new Error("Displayed recipient code check differs from the guarded intent.");
+  }
+  if (canonicalJson(result.guard.risk?.context) !== canonicalJson(summarizeRiskContext(contextSnapshot))) {
+    throw new Error("Reported risk context differs from the guarded intent.");
+  }
   const { request_id: requestId, intent_hash: intentHash } = result.guard;
   if (typeof requestId !== "string" || !REQUEST_ID_PATTERN.test(requestId)
     || typeof intentHash !== "string" || !HASH_PATTERN.test(intentHash)) {
@@ -234,6 +276,39 @@ export async function createSelfTransferReview({
     monotonicExpiresAt,
     bindingHash,
   });
+}
+
+// Review integrity remains meaningful after the two-minute signing window.
+// Outcome verification reuses it without reopening a signing authorization.
+export async function assertSelfTransferReviewIntegrity(review, cryptoObject = globalThis.crypto) {
+  if (!review || !Object.isFrozen(review) || !Object.isFrozen(review.guardedIntent)
+    || !Object.isFrozen(review.guardedIntent?.transaction)
+    || !Object.isFrozen(review.guardedIntent?.transaction?.recipient_code_check)
+    || !Object.isFrozen(review.context)
+    || !Object.isFrozen(review.signingParams) || !Object.isFrozen(review.signingParams.actions)
+    || !Object.isFrozen(review.signingParams.actions[0])
+    || !Object.isFrozen(review.signingParams.actions[0]?.params)) {
+    throw new Error("Transfer review is missing or its payload is not immutable.");
+  }
+  if (typeof review.requestId !== "string" || !REQUEST_ID_PATTERN.test(review.requestId)
+    || typeof review.intentHash !== "string" || !HASH_PATTERN.test(review.intentHash)
+    || typeof review.bindingHash !== "string" || !HASH_PATTERN.test(review.bindingHash)) {
+    throw new Error("Transfer review identity is malformed.");
+  }
+  const context = validateContext(review.context);
+  validateGuardedIntent(review.guardedIntent, context);
+  if (await sha256Hex(review.guardedIntent, cryptoObject) !== review.intentHash) {
+    throw new Error("Guarded intent changed after review.");
+  }
+  validateSigningParams(review.signingParams, review.guardedIntent);
+  const expectedBindingHash = await sha256Hex(
+    bindingMaterial(review.requestId, review.intentHash, review.expiresAt,
+      review.monotonicCreatedAt, review.monotonicExpiresAt, review.signingParams),
+    cryptoObject,
+  );
+  if (expectedBindingHash !== review.bindingHash) {
+    throw new Error("Transfer review binding changed after the local guard decision.");
+  }
 }
 
 export async function assertSelfTransferSigningBoundary({
@@ -289,35 +364,10 @@ export async function assertSelfTransferSigningBoundary({
   };
   assertMonotonicReviewActive();
   assertWallReviewActive();
-  if (typeof review.requestId !== "string" || !REQUEST_ID_PATTERN.test(review.requestId)
-    || typeof review.intentHash !== "string" || !HASH_PATTERN.test(review.intentHash)
-    || typeof review.bindingHash !== "string" || !HASH_PATTERN.test(review.bindingHash)) {
-    throw new Error("Transfer review identity is malformed.");
-  }
-  const context = validateContext(review.context);
-  validateGuardedIntent(review.guardedIntent, context);
-  if (await sha256Hex(review.guardedIntent, cryptoObject) !== review.intentHash) {
-    throw new Error("Guarded intent changed after review.");
-  }
-  validateSigningParams(review.signingParams, review.guardedIntent);
+  await assertSelfTransferReviewIntegrity(review, cryptoObject);
   if (selectedAccountId !== review.signingParams.signerId) {
     throw new Error("Selected account changed after review.");
   }
-  const expectedBindingHash = await sha256Hex(
-    bindingMaterial(
-      review.requestId,
-      review.intentHash,
-      review.expiresAt,
-      review.monotonicCreatedAt,
-      review.monotonicExpiresAt,
-      review.signingParams,
-    ),
-    cryptoObject,
-  );
-  if (expectedBindingHash !== review.bindingHash) {
-    throw new Error("Transfer review binding changed after the local guard decision.");
-  }
-
   assertWallReviewActive();
   const savedTestnetAccounts = await wallet.getAccounts({ network: NETWORK });
   if (!Array.isArray(savedTestnetAccounts)

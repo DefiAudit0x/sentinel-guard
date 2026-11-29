@@ -1,10 +1,15 @@
 import {
   assertSelfTransferSigningBoundary,
   createSelfTransferReview,
+  summarizeRiskContext,
   TESTNET_SELF_TRANSFER_ACCOUNT,
   TESTNET_SELF_TRANSFER_AMOUNT_NEAR,
   TESTNET_SELF_TRANSFER_AMOUNT_YOCTO,
 } from "./self_transfer.mjs";
+import {
+  extractWalletTransactionHash,
+  verifySelfTransferOutcome,
+} from "./transaction_verification.mjs";
 
 export const TESTNET_RECIPIENT = "defiaudit0x.testnet";
 export const MAX_AMOUNT_YOCTO = 100000000000000000000000n;
@@ -28,6 +33,13 @@ export function amountToYocto(amount) {
 
 function setText(element, text) {
   element.textContent = text;
+}
+
+function isExplicitWalletRejection(error) {
+  const endTags = error instanceof Error && error.name === "MeteorActionError"
+    ? error._reason?.endTags
+    : null;
+  return Array.isArray(endTags) && endTags.includes("USER_CANCELLED");
 }
 
 function clearAccounts(select) {
@@ -96,13 +108,14 @@ export function mountUI({
   const transferReview = document.querySelector("#transfer-review");
   const reviewStatus = document.querySelector("#review-status");
   const reviewDetails = document.querySelector("#review-details");
+  const transactionReference = document.querySelector("#transaction-reference");
   const signSelfTransferButton = document.querySelector("#sign-self-transfer");
   const cancelSelfTransferButton = document.querySelector("#cancel-self-transfer");
 
   if ([connectButton, accountSelect, walletStatus, form, amountInput, previousInput,
     ageInput, preflightButton, resultCard, resultStatus, resultDetails,
     prepareSelfTransferButton, selfTransferStatus, transferReview, reviewStatus,
-    reviewDetails, signSelfTransferButton, cancelSelfTransferButton].some((item) => !item)) {
+    reviewDetails, transactionReference, signSelfTransferButton, cancelSelfTransferButton].some((item) => !item)) {
     throw new TypeError("The local UI page is missing a required control.");
   }
 
@@ -293,6 +306,7 @@ export function mountUI({
   connectButton.disabled = !canConnect;
   accountSelect.disabled = true;
   transferReview.hidden = true;
+  transactionReference.hidden = true;
   updateButtons();
   if (!canConnect) {
     setText(walletStatus, "Wallet connection is disabled until a Meteor Testnet adapter is configured.");
@@ -384,11 +398,12 @@ export function mountUI({
         amountYocto: result.intent?.transaction?.amount_yocto || amountYocto,
         submitted: result.submitted,
         recipientCodeCheck: result.recipientCodeCheck
-          ? {
-            status: result.recipientCodeCheck.status,
-            reason: result.recipientCodeCheck.reason ?? null,
-          }
+          ? result.recipientCodeCheck
           : null,
+        riskContext: result.guard?.risk?.context ?? summarizeRiskContext(context),
+        riskScore: result.guard?.risk?.risk_score ?? null,
+        riskReasons: result.guard?.risk?.reasons ?? [],
+        contextNote: "UNKNOWN is not zero. PROVIDED values are caller supplied, not independently verified.",
         note: "This generic preflight is read-only and does not call transaction signing or submission.",
       }, null, 2));
     } catch (error) {
@@ -497,6 +512,9 @@ export function mountUI({
         latestBalanceYocto: review.balanceYocto,
         guardRequestId: review.requestId,
         guardedIntentHash: review.intentHash,
+        recipientCodeCheck: review.guardedIntent.transaction.recipient_code_check,
+        riskContext: summarizeRiskContext(review.context),
+        contextNote: "UNKNOWN history adds no points; supplied values are not independently verified by this app.",
         reviewBindingHash: review.bindingHash,
         expiresAt: new Date(review.expiresAt).toISOString(),
         feeNote: "No transaction-fee estimate is provided. The wallet must show its own confirmation; verify the exact details there.",
@@ -585,12 +603,43 @@ export function mountUI({
           updateButtons();
         },
       });
-      await wallet.signAndSendTransaction(approvedReview.signingParams, reviewDeadline);
-      setText(reviewStatus, "The wallet returned a result. The fixed-transfer flow is locked for this page session; verify the outcome in wallet/Testnet before reloading or taking another action.");
+      const walletResult = await wallet.signAndSendTransaction(approvedReview.signingParams, reviewDeadline);
+      walletRequestPending = false;
+      walletOutcomeRequiresVerification = true;
+      updateButtons();
+      const transactionHash = extractWalletTransactionHash(walletResult);
+      transactionReference.hidden = !transactionHash;
+      if (transactionHash) {
+        transactionReference.href = `https://explorer.testnet.near.org/transactions/${encodeURIComponent(transactionHash)}`;
+        setText(transactionReference, `Open NEAR Testnet transaction ${transactionHash}`);
+      } else {
+        transactionReference.removeAttribute?.("href");
+        setText(transactionReference, "");
+      }
+      const verificationMessage = transactionHash
+        ? `Wallet returned transaction ${transactionHash}; independently checking its finalized Testnet execution. The fixed-transfer flow remains locked for this page session.`
+        : "Wallet returned without one valid transaction hash. Outcome is UNKNOWN; verify the wallet and Testnet before taking further action. The fixed-transfer flow remains locked for this page session.";
+      setText(reviewStatus, verificationMessage);
+      setText(selfTransferStatus, verificationMessage);
+      const verification = await verifySelfTransferOutcome({
+        walletResult,
+        review: approvedReview,
+        cryptoObject,
+        fetchImpl,
+        setTimeoutImpl,
+        clearTimeoutImpl,
+      });
+      const outcomeMessage = `${verification.message} The fixed-transfer flow remains locked for this page session.`;
+      setText(reviewStatus, outcomeMessage);
+      setText(selfTransferStatus, outcomeMessage);
     } catch (error) {
       if (walletPromptStarted) {
         walletOutcomeRequiresVerification = true;
-        const message = `The wallet request returned an error or was rejected: ${error instanceof Error ? error.message : "unknown error"}. This page cannot cancel a prompt after it opens, and the outcome may be unknown. The fixed-transfer flow is locked for this page session; verify in wallet/Testnet before reloading or retrying.`;
+        const state = isExplicitWalletRejection(error) ? "REJECTED" : "UNKNOWN";
+        const detail = state === "REJECTED"
+          ? "The Meteor SDK explicitly reported USER_CANCELLED before returning a transaction outcome."
+          : `The wallet request returned an error without a reliable pre-submission rejection signal: ${error instanceof Error ? error.message : "unknown error"}.`;
+        const message = `${state} · ${detail} This page cannot cancel a prompt after it opens; verify wallet/Testnet before taking further action. The fixed-transfer flow is locked for this page session.`;
         setText(reviewStatus, message);
         setText(selfTransferStatus, message);
       } else {

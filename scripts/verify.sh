@@ -13,7 +13,7 @@ fi
 
 "$PYTHON" -m pytest -q
 "$PYTHON" -m unittest discover -s tests -v
-node --test tests/guarded_agent_bridge.test.js tests/near_testnet_preflight.test.js tests/local_ui.test.mjs tests/local_ui_server.test.js
+node --test tests/guarded_agent_bridge.test.js tests/near_testnet_preflight.test.js tests/local_ui.test.mjs tests/local_ui_server.test.js tests/transaction_verification.test.mjs
 npm run ui:build
 "$PYTHON" -m compileall -q sentinel_guard tests
 git diff --check HEAD

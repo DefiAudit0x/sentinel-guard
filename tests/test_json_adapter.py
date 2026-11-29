@@ -93,6 +93,67 @@ class JsonAdapterTests(unittest.TestCase):
         self.assertIsNone(response["error"])
         self.assertNotIn("risk", response)
 
+    def test_history_unknown_zero_and_nonzero_survive_json_reporting(self):
+        for field in ("account_age_days", "previous_interactions"):
+            for value, status in ((None, "UNKNOWN"), (0, "PROVIDED_ZERO"), (100, "PROVIDED_NONZERO")):
+                with self.subTest(field=field, value=value):
+                    request = make_request()
+                    request["intent"]["transaction"].pop(field)
+                    if value is not None:
+                        request["intent"]["transaction"][field] = value
+                    response = self.evaluate(request)
+                    self.assertEqual(response["risk"]["context"][field], {
+                        "status": status, "value": value,
+                    })
+                    self.assertEqual(response["risk"]["risk_score"],
+                                     (15 if field == "account_age_days" else 10) if value == 0 else 0)
+
+    def test_native_code_record_is_hash_bound_and_not_a_learned_baseline(self):
+        request = make_request()
+        check = {
+            "status": "NOT_APPLICABLE", "network": "testnet", "accountId": "alice.near",
+            "codeHash": "1" * 32, "baselineHash": None,
+        }
+        request["intent"]["transaction"]["recipient_code_check"] = check
+        response = self.evaluate(request)
+        self.assertEqual(response["decision"], "ALLOW")
+        self.assertEqual(response["risk"]["risk_score"], 0)
+        original_hash = response["intent_hash"]
+        check["codeHash"] = "1" * 31 + "2"
+        self.assertNotEqual(self.evaluate(request)["intent_hash"], original_hash)
+
+    def test_code_integrity_record_cannot_hide_changed_or_conflicting_signals(self):
+        request = make_request()
+        check = {
+            "status": "CHANGED", "network": "testnet", "accountId": "alice.near",
+            "codeHash": "1" * 31 + "2", "baselineHash": "1" * 32,
+        }
+        request["intent"]["transaction"]["recipient_code_check"] = check
+        self.assertEqual(self.evaluate(request)["decision"], "BLOCK")
+        check["status"] = "MATCHED"
+        self.assertEqual(self.evaluate(request)["decision"], "BLOCK")
+        self.assertEqual(self.evaluate_policy_only(request)["status"], "INVALID_INPUT")
+        check.update(status="NOT_APPLICABLE", baselineHash=None)
+        request["intent"]["transaction"]["recipient_code_changed"] = True
+        self.assertEqual(self.evaluate(request)["decision"], "BLOCK")
+
+    def test_non_native_action_cannot_use_the_not_applicable_code_exception(self):
+        from sentinel_guard.transaction_simulator import simulate_transaction
+
+        request = make_request()
+        transaction = request["intent"]["transaction"]
+        transaction["recipient_code_check"] = {
+            "status": "NOT_APPLICABLE", "network": "testnet", "accountId": "alice.near",
+            "codeHash": "1" * 32, "baselineHash": None,
+        }
+        request["intent"]["action"] = "function_call"
+        self.assertEqual(self.evaluate(request)["status"], "INVALID_INPUT")
+        transaction["amount_yocto"] = 1
+        result = simulate_transaction("function_call", "alice.near", transaction, None)
+        self.assertEqual(result.status.value, "INVALID_INPUT")
+        self.assertEqual(result.policy.status.value, "NOT_EVALUATED")
+        self.assertEqual(result.risk.status.value, "NOT_EVALUATED")
+
     def test_policy_only_denies_unapproved_recipient_without_running_risk(self):
         request = make_request()
         request["intent"]["resource"] = "mallory.near"

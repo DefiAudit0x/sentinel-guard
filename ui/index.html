@@ -58,12 +58,14 @@
 
           <details class="context-details">
             <summary>Optional risk context</summary>
-            <p class="hint">Only enter values you actually know. These caller-supplied values are not independently verified. Leaving them blank may produce NEEDS_REVIEW; they are never invented by the app.</p>
+            <p class="hint">Leave unavailable history blank: it stays UNKNOWN and adds no risk points. Enter zero or a non-zero whole number only after verifying it from reliable account/history records. Results distinguish UNKNOWN, PROVIDED_ZERO and PROVIDED_NONZERO; supplied values are not independently verified by this app. Known adverse values retain their risk reasons and points.</p>
             <label for="previous-interactions">Previous interactions with this recipient</label>
             <input id="previous-interactions" type="number" min="0" step="1" inputmode="numeric" />
             <label for="account-age-days">Account age (days)</label>
             <input id="account-age-days" type="number" min="0" step="1" inputmode="numeric" />
           </details>
+
+          <p class="hint">A native Transfer does not execute recipient contract code. Without an explicit operator code-integrity requirement, its code check is NOT_APPLICABLE; no observed hash is adopted as a baseline. An operator-required code-integrity check still needs an approved baseline and blocks changed code.</p>
 
           <p id="rpc-disclosure" class="hint" role="note">The policy-only check runs before any RPC. If policy allows the request and the other preflight checks pass, the read-only preflight sends the selected sender and recipient public account IDs to <code>https://rpc.testnet.near.org</code> for read-only account lookups. Final risk evaluation runs after those account reads and may return WARN or BLOCK. The local server's request-supplied sender account ID is not proof of wallet ownership.</p>
           <button id="run-preflight" class="button button-secondary" type="submit" disabled>Run read-only preflight</button>
@@ -87,8 +89,10 @@
           <p class="step">FINAL REVIEW · NO AUTO-SIGN</p>
           <h3 id="review-heading">Review the exact wallet request</h3>
           <p class="hint">The review is bound to the guard request, with a two-minute deadline from review creation that remains active after you click Sign and ends only when the wallet prompt starts. If it expires before then, the wallet prompt will not open. Before the wallet request is handed off, the review is cancelled if the page is hidden, loses focus, resumes or is restored. After a wallet prompt opens, this page cannot cancel it; handle it in Meteor and verify the outcome before any retry. Browsers cannot guarantee detecting every OS sleep if lifecycle signals are missed and both clocks pause. Check the network, sender, receiver, action and exact amount here and again in the wallet.</p>
+          <p class="hint">After the wallet returns, this page sends the returned transaction hash and exact sender account ID to <code>https://rpc.testnet.near.org</code> using <code>tx</code> with <code>wait_until: FINAL</code>. A wallet response alone is not success. The page makes one verification request only; timeouts, malformed responses, or mismatches remain UNKNOWN or NEEDS_REVIEW and are not retried automatically.</p>
           <pre id="review-details" aria-live="polite"></pre>
           <p id="review-status" role="status" class="review-status"></p>
+          <a id="transaction-reference" href="" target="_blank" rel="noopener noreferrer" hidden></a>
           <button id="sign-self-transfer" class="button button-danger" type="button" disabled>Sign &amp; send this exact 0.001 NEAR transfer</button>
           <button id="cancel-self-transfer" class="button button-tertiary" type="button" disabled>Cancel review</button>
         </section>

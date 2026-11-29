@@ -13,7 +13,7 @@ const MAX_AMOUNT_DIGITS = 80;
 const CODE_HASH_BASELINES_ENV_VAR = "SENTINEL_GUARD_CODE_HASH_BASELINES";
 const EMPTY_CODE_HASH = "1".repeat(32);
 const BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-const RESERVED_CONTEXT_FIELDS = ["recipient_is_contract", "recipient_code_changed"];
+const RESERVED_CONTEXT_FIELDS = ["recipient_is_contract", "recipient_code_changed", "recipient_code_check"];
 const DECIMAL_PATTERN = new RegExp(`^(?:0|[1-9][0-9]{0,${MAX_AMOUNT_DIGITS - 1}})$`);
 const ACCOUNT_ID_PATTERN = /^[a-z0-9]+(?:[._-][a-z0-9]+)*(?![\s\S])/;
 
@@ -106,14 +106,22 @@ function makeTransferIntent({ recipient, amountYocto, context = {} }) {
 }
 
 function withDerivedRecipientSignals(intent, recipientAccount, baselineHash) {
-  const recipientIsContract = recipientAccount.codeHash !== EMPTY_CODE_HASH;
-  const recipientCodeChanged = recipientAccount.codeHash !== baselineHash;
+  // Transfer does not execute recipient code. An explicit host code-integrity
+  // invariant still requires an approved baseline; an absent baseline is never
+  // learned from this observation or represented as an unchanged-code fact.
+  const status = baselineHash === null ? "NOT_APPLICABLE"
+    : recipientAccount.codeHash === baselineHash ? "MATCHED" : "CHANGED";
   return freezeRecursively({
     ...intent,
     transaction: {
       ...intent.transaction,
-      recipient_is_contract: recipientIsContract,
-      recipient_code_changed: recipientCodeChanged,
+      recipient_code_check: {
+        status,
+        network: "testnet",
+        accountId: intent.transaction.recipient,
+        codeHash: recipientAccount.codeHash,
+        baselineHash,
+      },
     },
   });
 }
@@ -238,7 +246,13 @@ async function preflightTestnetNativeTransfer({
   fetchImpl = globalThis.fetch,
   adapterRunner,
   policyAdapterRunner,
+  // A configured baseline opts into the previous strict account-integrity
+  // policy. Hosts may also require it explicitly, including when it is missing.
+  // This option is never accepted from the browser's request body or context.
+  requireCodeIntegrity = false,
 }) {
+  if (typeof requireCodeIntegrity !== "boolean") throw new TypeError("requireCodeIntegrity must be a boolean");
+  const codeIntegrityRequired = requireCodeIntegrity || process.env[CODE_HASH_BASELINES_ENV_VAR] !== undefined;
   const intent = makeTransferIntent({ recipient, amountYocto, context });
   if (!connector || typeof connector !== "object" || connector.network !== "testnet"
     || typeof connector.wallet !== "function") {
@@ -278,8 +292,8 @@ async function preflightTestnetNativeTransfer({
     });
   }
 
-  const baselineHash = configuredBaselineFor(recipient);
-  if (!baselineHash) {
+  const baselineHash = codeIntegrityRequired ? configuredBaselineFor(recipient) : null;
+  if (codeIntegrityRequired && !baselineHash) {
     return makeNeedsReview({
       intent,
       policyResult,
@@ -321,16 +335,11 @@ async function preflightTestnetNativeTransfer({
   const finalIntent = withDerivedRecipientSignals(intent, recipientAccount, baselineHash);
   const riskOptions = adapterRunner ? { adapterRunner } : {};
   const finalGuard = evaluateIntent({ request_id: requestId, intent: finalIntent }, riskOptions);
-  const codeHashStatus = recipientAccount.codeHash === baselineHash ? "MATCHED" : "CHANGED";
-  const recipientCodeCheck = {
-    status: codeHashStatus,
-    network: "testnet",
-    accountId: recipient,
-    codeHash: recipientAccount.codeHash,
-  };
+  const recipientCodeCheck = finalIntent.transaction.recipient_code_check;
+  const codeHashStatus = recipientCodeCheck.status;
   if (finalGuard.error || finalGuard.response.status !== "COMPLETED") {
     return makeNeedsReview({
-      intent,
+      intent: finalIntent,
       policyResult,
       account,
       codeHashStatus,
@@ -341,7 +350,7 @@ async function preflightTestnetNativeTransfer({
     return {
       mode: "TESTNET_PREFLIGHT_READ_ONLY",
       status: finalGuard.response.decision === "BLOCK" ? "BLOCKED" : "NEEDS_REVIEW",
-      intent,
+      intent: finalIntent,
       guard: finalGuard.response,
       account,
       recipientCodeCheck,
@@ -352,7 +361,7 @@ async function preflightTestnetNativeTransfer({
   return {
     mode: "TESTNET_PREFLIGHT_READ_ONLY",
     status: "PREPARED_NOT_SUBMITTED",
-    intent,
+    intent: finalIntent,
     guard: finalGuard.response,
     account,
     recipientCodeCheck,

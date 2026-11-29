@@ -38,6 +38,17 @@ def simulation_result_to_dict(result: SimulationResult) -> dict[str, Any]:
             "risk_score": result.risk.risk_score,
             "reasons": list(result.risk.reasons),
             "error": result.risk.error,
+            "context": (
+                {
+                    field: {
+                        "status": getattr(result.risk.context, field).status,
+                        "value": getattr(result.risk.context, field).value,
+                    }
+                    for field in ("account_age_days", "previous_interactions")
+                }
+                if result.risk.context is not None
+                else None
+            ),
         },
         "reasons": list(result.reasons),
     }
