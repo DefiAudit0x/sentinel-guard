@@ -25,7 +25,7 @@ const CONTEXT_FIELDS = new Set(["previous_interactions", "account_age_days"]);
 const PROJECT_ROOT = path.resolve(__dirname, "..");
 const DEFAULT_STATIC_ROOT = path.join(PROJECT_ROOT, "dist");
 const POLICY_ENV_VAR = "SENTINEL_GUARD_POLICY_FILE";
-const CSP_CONNECT_ORIGINS = [new URL(TESTNET_RPC_URL).origin];
+const CSP_CONNECT_ORIGINS = [new URL(TESTNET_RPC_URL).origin, "https://test.rpc.fastnear.com"];
 const CSP_IMAGE_SOURCES = ["'self'", "data:"];
 
 class HttpError extends Error {

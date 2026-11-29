@@ -389,7 +389,7 @@ test("a rehashed derived signal cannot escape the original review binding at sig
 });
 
 test("rejects cross-origin requests and never serves files outside the UI asset allow-list", async () => {
-  const allowedConnectOrigins = [new URL(TESTNET_RPC_URL).origin];
+  const allowedConnectOrigins = [new URL(TESTNET_RPC_URL).origin, "https://test.rpc.fastnear.com"];
   const allowedImageSources = ["'self'", "data:"];
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), "sentinel-ui-static-"));
   const staticRoot = path.join(temp, "public");
