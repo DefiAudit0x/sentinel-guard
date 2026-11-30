@@ -72,6 +72,27 @@ class JsonAdapterTests(unittest.TestCase):
         self.assertEqual(response["risk"]["decision"], "ALLOW")
         self.assertEqual(response["risk"]["risk_score"], 0)
 
+    def test_wallet_identity_is_hash_bound_and_does_not_change_recipient_policy(self):
+        request = make_request()
+        transaction = request["intent"]["transaction"]
+        transaction["amount_yocto"] = "1000000000000000000000"
+        identity = {"network": "testnet", "accountId": "alice.near", "publicKey": "ed25519:" + "1" * 32}
+        transaction["wallet_identity"] = identity
+        allowed = self.evaluate(request)
+        self.assertEqual(allowed["decision"], "ALLOW")
+        self.assertEqual(self.evaluate_policy_only(request)["allowed"], True)
+        identity["publicKey"] = "ed25519:" + "2" * 32
+        self.assertNotEqual(self.evaluate(request)["intent_hash"], allowed["intent_hash"])
+        for key, value in (("network", "mainnet"), ("accountId", "other.testnet"), ("publicKey", "invalid")):
+            previous = identity[key]
+            identity[key] = value
+            self.assertEqual(self.evaluate(request)["status"], "INVALID_INPUT")
+            self.assertEqual(self.evaluate_policy_only(request)["status"], "INVALID_INPUT")
+            identity[key] = previous
+        transaction["amount_yocto"] = "1"
+        self.assertEqual(self.evaluate(request)["status"], "INVALID_INPUT")
+        self.assertEqual(self.evaluate_policy_only(request)["status"], "INVALID_INPUT")
+
     def test_policy_only_gate_returns_no_risk_result(self):
         request = make_request()
         request["intent"]["transaction"].pop("previous_interactions")

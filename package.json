@@ -10,7 +10,7 @@
   "scripts": {
     "ui:build": "vite build",
     "ui": "npm run ui:build && node app/local_ui_server.js",
-    "test:ui": "node --test tests/local_ui.test.mjs tests/local_ui_server.test.js tests/transaction_verification.test.mjs"
+    "test:ui": "node --test tests/local_ui.test.mjs tests/local_ui_server.test.js tests/transaction_verification.test.mjs tests/wallet_identity.test.js"
   },
   "dependencies": {
     "@meteorwallet/sdk": "3.24.1",

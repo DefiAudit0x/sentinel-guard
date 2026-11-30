@@ -11,10 +11,13 @@ if [[ ! -x "$PYTHON" ]]; then
   exit 127
 fi
 
+"$PYTHON" -c 'import sys; assert sys.version_info[:2] == (3, 12), f"Python 3.12.x is required; found {sys.version.split()[0]}"'
 "$PYTHON" -m pytest -q
 "$PYTHON" -m unittest discover -s tests -v
-node --test tests/guarded_agent_bridge.test.js tests/near_testnet_preflight.test.js tests/local_ui.test.mjs tests/local_ui_server.test.js tests/transaction_verification.test.mjs
-npm run ui:build
+node --test tests/guarded_agent_bridge.test.js tests/near_testnet_preflight.test.js tests/local_ui.test.mjs tests/local_ui_server.test.js tests/transaction_verification.test.mjs tests/wallet_identity.test.js
+UI_BUILD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sentinel-guard-verify-build.XXXXXX")"
+npm run ui:build -- --outDir "$UI_BUILD_DIR"
+printf 'Production UI bundle written to %s\n' "$UI_BUILD_DIR"
 "$PYTHON" -m compileall -q sentinel_guard tests
 git diff --check HEAD
 

@@ -1,6 +1,5 @@
 import {
   assertSelfTransferReviewIntegrity,
-  TESTNET_SELF_TRANSFER_ACCOUNT,
 } from "./self_transfer.mjs";
 
 export const TESTNET_RPC_URL = "https://rpc.testnet.near.org";
@@ -89,6 +88,7 @@ function matchesReviewedTransfer(transaction, transactionHash, review) {
 
 async function requestFinalTransaction({
   transactionHash,
+  senderAccountId,
   fetchImpl,
   timeoutMs,
   setTimeoutImpl,
@@ -113,7 +113,7 @@ async function requestFinalTransaction({
         method: "tx",
         params: {
           tx_hash: transactionHash,
-          sender_account_id: TESTNET_SELF_TRANSFER_ACCOUNT,
+          sender_account_id: senderAccountId,
           wait_until: "FINAL",
         },
       }),
@@ -167,6 +167,7 @@ export async function verifySelfTransferOutcome({
   try {
     execution = await requestFinalTransaction({
       transactionHash,
+      senderAccountId: review.signingParams.signerId,
       fetchImpl,
       timeoutMs,
       setTimeoutImpl,

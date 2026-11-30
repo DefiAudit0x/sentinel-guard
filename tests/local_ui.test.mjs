@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { amountToYocto, mountUI, TESTNET_RECIPIENT } from "../ui/controller.mjs";
@@ -10,9 +11,18 @@ import {
   summarizeRiskContext,
   TESTNET_SELF_TRANSFER_ACCOUNT,
   TESTNET_SELF_TRANSFER_AMOUNT_YOCTO,
+  walletOwnershipMessage,
 } from "../ui/self_transfer.mjs";
 
+const require = createRequire(import.meta.url);
+const { createLocalUiServer } = require("../app/local_ui_server.js");
+const { makeProofSigner } = require("./wallet_identity_fixture.js");
+
 let guardRequestCounter = 1;
+const fixtureIdentity = (accountId = TESTNET_SELF_TRANSFER_ACCOUNT) => ({
+  network: "testnet", accountId, publicKey: `ed25519:${"1".repeat(32)}`,
+});
+const sessionIdentityFetch = async () => ({ ok: true, json: async () => fixtureIdentity() });
 
 function deferred() {
   let resolve;
@@ -44,6 +54,7 @@ async function hashIntent(intent) {
 }
 
 async function makeSelfTransferResult({
+  identity = fixtureIdentity(),
   context = { previous_interactions: 3, account_age_days: 365 },
   intent: suppliedIntent,
   guard: suppliedGuard = {},
@@ -52,12 +63,13 @@ async function makeSelfTransferResult({
 } = {}) {
   const intent = suppliedIntent || {
     action: "transfer",
-    resource: TESTNET_SELF_TRANSFER_ACCOUNT,
+    resource: identity.accountId,
     transaction: {
-      recipient: TESTNET_SELF_TRANSFER_ACCOUNT,
+      recipient: identity.accountId,
+      wallet_identity: identity,
       amount_yocto: TESTNET_SELF_TRANSFER_AMOUNT_YOCTO,
       recipient_code_check: {
-        status: "NOT_APPLICABLE", network: "testnet", accountId: TESTNET_SELF_TRANSFER_ACCOUNT,
+        status: "NOT_APPLICABLE", network: "testnet", accountId: identity.accountId,
         codeHash: "1".repeat(32), baselineHash: null,
       },
       ...context,
@@ -81,7 +93,7 @@ async function makeSelfTransferResult({
     },
     account: {
       network: "testnet",
-      accountId: TESTNET_SELF_TRANSFER_ACCOUNT,
+      accountId: identity.accountId,
       balanceYocto: "5000000000000000000000",
       ...suppliedAccount,
     },
@@ -129,6 +141,7 @@ async function makeSelfTransferApp({
   document.elements.get("#previous-interactions").value = "3";
   document.elements.get("#account-age-days").value = "365";
   const wallet = makeConnectedWallet(calls, getAccountsImpl || (async () => walletAccounts));
+  wallet.getVerifiedIdentity = async () => result?.intent?.transaction?.wallet_identity || fixtureIdentity();
   wallet.signAndSendTransaction = async (params, options) => {
     calls.signAndSendTransaction += 1;
     calls.signingParams = params;
@@ -214,7 +227,7 @@ class FakeElement {
 
 function makeDocument() {
   const ids = [
-    "#connect-wallet", "#account-select", "#wallet-status", "#preflight-form",
+    "#connect-wallet", "#verify-wallet", "#account-select", "#wallet-status", "#preflight-form",
     "#amount", "#previous-interactions", "#account-age-days", "#run-preflight",
     "#result-card", "#result-status", "#result-details", "#prepare-self-transfer",
     "#self-transfer-status", "#transfer-review", "#review-status", "#review-details",
@@ -247,8 +260,8 @@ function makeDocument() {
 }
 
 class FakeWindow {
-  constructor() {
-    this.location = { origin: "http://127.0.0.1:4173" };
+  constructor(origin = "http://127.0.0.1:4173") {
+    this.location = { origin };
     this.listeners = new Map();
   }
   addEventListener(type, listener) {
@@ -310,9 +323,9 @@ test("discloses Meteor SDK sign-in scope, separate transfer review, and RPC data
   assert.ok(rpcIndex >= 0 && rpcIndex < preflightIndex, "RPC disclosure must precede preflight");
   const riskDisclosure = markup.slice(riskIndex, connectIndex);
   assert.match(riskDisclosure, /@meteorwallet\/sdk/i);
-  assert.match(riskDisclosure, /requests only ordinary NEAR Testnet account sign-in/i);
-  assert.match(riskDisclosure, /does not request a function-call key, a message signature, or a transaction/i);
-  assert.match(riskDisclosure, /fixed self-transfer is a separate flow/i);
+  assert.match(riskDisclosure, /Connect does not request a function-call key, message signature, or transaction/i);
+  assert.match(riskDisclosure, /Verify button requests an off-chain NEP-413 ownership proof, not a transaction/i);
+  assert.match(riskDisclosure, /fixed self-transfer requires that proof, local ALLOW, an exact review, and a second click/i);
   assert.match(riskDisclosure, /live transfer has not been tested/i);
   assert.match(markup, /Testnet account record saved by Meteor SDK/i);
   assert.match(markup, /not a live wallet account list/i);
@@ -507,6 +520,7 @@ test("mocked fixed transfer uses the Testnet account record saved by Meteor SDK 
     MeteorConnect: StubMeteorConnect,
     webpage_local_storage: {},
     windowObject: new FakeWindow(),
+    fetchImpl: sessionIdentityFetch,
   });
   const document = makeDocument();
   document.elements.get("#previous-interactions").value = "3";
@@ -525,7 +539,8 @@ test("mocked fixed transfer uses the Testnet account record saved by Meteor SDK 
   assert.equal(calls.actions.some(({ id }) => id === "near::sign_transactions"), false);
 
   await document.elements.get("#prepare-self-transfer").emit("click");
-  assert.equal(document.elements.get("#transfer-review").hidden, false);
+  assert.equal(document.elements.get("#transfer-review").hidden, false,
+    document.elements.get("#self-transfer-status").textContent);
   assert.deepEqual(calls.prompts, ["near::sign_in"], "ALLOW and review must not open a transaction prompt");
   assert.equal(calls.actions.some(({ id }) => id === "near::sign_transactions"), false);
 
@@ -590,6 +605,7 @@ test("Meteor adapter does not open the wallet prompt when SDK action creation ou
     windowObject: new FakeWindow(),
     clock: () => now,
     monotonicClock: () => monotonicNow,
+    fetchImpl: sessionIdentityFetch,
   });
   const wallet = await adapter.connect();
   const createdAt = now;
@@ -660,6 +676,7 @@ test("Meteor adapter blocks a late wallet prompt when wall time moves backward d
     windowObject: new FakeWindow(),
     clock: () => wallNow,
     monotonicClock: () => monotonicNow,
+    fetchImpl: sessionIdentityFetch,
   });
   const wallet = await adapter.connect();
   const createdAt = wallNow;
@@ -702,6 +719,119 @@ test("Meteor SDK adapter rejects a non-Testnet sign-in result", async () => {
     windowObject: new FakeWindow(),
   });
   await assert.rejects(adapter.connect(), /NEAR Testnet account/);
+});
+
+test("Meteor adapter accepts only configured proxy or valid loopback application origins", () => {
+  class MeteorStub {}
+  const createAt = (origin) => createMeteorConnectAdapter({ MeteorConnect: MeteorStub,
+    webpage_local_storage: {}, windowObject: new FakeWindow(origin) });
+  assert.doesNotThrow(() => createAt("http://127.0.0.1:4173"));
+  assert.doesNotThrow(() => createAt("https://defiaudit.loc.cc"));
+  for (const origin of ["http://localhost:4173", "http://127.0.0.1:99999", "https://attacker.invalid"]) {
+    assert.throws(() => createAt(origin), /not an approved Sentinel Guard application origin/);
+  }
+});
+
+test("Meteor ownership authentication is a separate explicit NEP-413 action and supports a dynamic Testnet account", async () => {
+  const identity = fixtureIdentity("new-connected.testnet");
+  const account = { identifier: { blockchain: "near", network: "testnet", accountId: identity.accountId } };
+  const actions = [];
+  const requests = [];
+  const challenge = { id: "a".repeat(64), accountId: identity.accountId,
+    audience: "http://127.0.0.1:4173", recipient: "127.0.0.1:4173", network: "testnet", chainId: "testnet",
+    purpose: "wallet-ownership-verification", nonce: btoa("x".repeat(32)), expiresAt: Date.now() + 120_000 };
+  challenge.message = walletOwnershipMessage(challenge);
+  class MeteorStub {
+    async initialize() {}
+    async getAccount() { return account; }
+    async createAction(request) {
+      actions.push(request);
+      return { promptForExecution: async () => request.id === "near::sign_in" ? account
+        : { accountId: identity.accountId, publicKey: identity.publicKey, signature: "mock-proof-only" } };
+    }
+  }
+  const adapter = createMeteorConnectAdapter({ MeteorConnect: MeteorStub, webpage_local_storage: {},
+    windowObject: new FakeWindow(), fetchImpl: async (url, options) => {
+      requests.push({ url, options });
+      return { ok: true, json: async () => url.endsWith("challenge") ? challenge : identity };
+    } });
+  const wallet = await adapter.connect();
+  assert.deepEqual(actions.map((action) => action.id), ["near::sign_in"]);
+  assert.equal(requests.length, 0);
+  assert.deepEqual(await wallet.authenticate(), identity);
+  assert.deepEqual(actions.map((action) => action.id), ["near::sign_in", "near::sign_message"]);
+  assert.deepEqual(actions[1].input.target, account.identifier);
+  assert.equal(actions[1].input.messageParams.nonce.length, 32);
+  assert.equal(actions[1].input.messageParams.recipient, challenge.recipient);
+  assert.equal(actions[1].input.messageParams.message, challenge.message);
+  const proof = JSON.parse(requests[1].options.body);
+  assert.equal(proof.accountId, identity.accountId);
+  assert.equal(proof.challengeId, challenge.id);
+  const challengeRequest = JSON.parse(requests[0].options.body);
+  assert.deepEqual(challengeRequest, { accountId: identity.accountId });
+  assert.deepEqual(await wallet.getVerifiedIdentity(), identity);
+  const deadline = { createdAt: Date.now(), expiresAt: Date.now() + 120_000,
+    monotonicCreatedAt: 0, monotonicExpiresAt: 120_000 };
+  const params = { network: "testnet", signerId: identity.accountId, receiverId: identity.accountId,
+    actions: [{ type: "Transfer", params: { deposit: TESTNET_SELF_TRANSFER_AMOUNT_YOCTO } }] };
+  for (const changed of [
+    { ...params, network: "mainnet" }, { ...params, receiverId: "different.testnet" },
+    { ...params, actions: [{ type: "FunctionCall", params: {} }] },
+    { ...params, actions: [{ type: "Transfer", params: { deposit: "1" } }] },
+    { ...params, actions: [...params.actions, ...params.actions] },
+    { ...params, asset: "FT" }, { ...params, asset: "NFT" },
+  ]) await assert.rejects(wallet.signAndSendTransaction(changed, deadline));
+  assert.equal(actions.some((action) => action.id === "near::sign_transactions"), false);
+});
+
+test("Meteor receives and signs the exact server-issued NEP-413 message and recipient", async (t) => {
+  const accountId = "browser-bound.testnet";
+  const signer = makeProofSigner(accountId);
+  const rpcFetch = async (_url, options) => {
+    const request = JSON.parse(options.body);
+    const result = request.method === "status" ? { chain_id: "testnet" } : { permission: "FullAccess", nonce: 0 };
+    return { ok: true, json: async () => ({ jsonrpc: "2.0", id: request.id, result }) };
+  };
+  const server = createLocalUiServer({ fetchImpl: rpcFetch });
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  t.after(() => new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve())));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const account = { identifier: { blockchain: "near", network: "testnet", accountId } };
+  let issuedChallenge;
+  let meteorMessageParams;
+  let browserCookie;
+  class SigningMeteorStub {
+    async initialize() {}
+    async getAccount() { return account; }
+    async createAction(action) {
+      if (action.id === "near::sign_message") meteorMessageParams = action.input.messageParams;
+      return { promptForExecution: async () => action.id === "near::sign_in" ? account
+        : signer.proof({ ...issuedChallenge, message: meteorMessageParams.message,
+          recipient: meteorMessageParams.recipient,
+          nonce: Buffer.from(meteorMessageParams.nonce).toString("base64") }) };
+    }
+  }
+  const adapter = createMeteorConnectAdapter({ MeteorConnect: SigningMeteorStub, webpage_local_storage: {},
+    windowObject: new FakeWindow(origin), fetchImpl: async (url, options) => {
+      const headers = { ...options.headers, ...(options.method === "POST" ? { origin } : {}),
+        ...(browserCookie ? { cookie: browserCookie } : {}) };
+      const response = await fetch(new URL(url, origin), { ...options, headers });
+      const setCookie = response.headers.get("set-cookie");
+      if (setCookie) browserCookie = setCookie.split(";")[0];
+      if (url.endsWith("/challenge")) issuedChallenge = await response.clone().json();
+      return response;
+    } });
+  const wallet = await adapter.connect();
+  assert.deepEqual(await wallet.authenticate(), signer.identity);
+  assert.equal(meteorMessageParams.message, issuedChallenge.message);
+  assert.equal(meteorMessageParams.recipient, issuedChallenge.recipient);
+  assert.equal(issuedChallenge.recipient, new URL(origin).host);
+  assert.equal(issuedChallenge.audience, origin);
+  assert.deepEqual([...meteorMessageParams.nonce], [...Buffer.from(issuedChallenge.nonce, "base64")]);
+  assert.deepEqual(await wallet.getVerifiedIdentity(), signer.identity);
 });
 
 test("leaves unknown risk context out instead of inventing history", async () => {
@@ -779,6 +909,7 @@ test("fixed self-transfer requires a separate click and sends the same frozen ex
   assert.equal(app.calls.requests.length, 1);
   const requestBody = JSON.parse(app.calls.requests[0].options.body);
   assert.deepEqual(requestBody, {
+    network: "testnet",
     accountId: TESTNET_SELF_TRANSFER_ACCOUNT,
     recipient: TESTNET_SELF_TRANSFER_ACCOUNT,
     amountYocto: TESTNET_SELF_TRANSFER_AMOUNT_YOCTO,
@@ -811,6 +942,32 @@ test("fixed self-transfer requires a separate click and sends the same frozen ex
   assert.deepEqual(app.calls.getAccountsOptions, { network: "testnet" });
   await app.document.elements.get("#sign-self-transfer").emit("click");
   assert.equal(app.calls.signAndSendTransaction, 1, "one guard request can reach the mock signer at most once");
+});
+
+test("controller binds a different verified connected account to its own immutable self-transfer", async () => {
+  const identity = fixtureIdentity("fresh-connected.testnet");
+  const app = await makeSelfTransferApp({ result: await makeSelfTransferResult({ identity }),
+    walletAccounts: [{ accountId: identity.accountId }] });
+  await app.document.elements.get("#prepare-self-transfer").emit("click");
+  assert.equal(app.calls.requests[0].url, "/api/self-transfer/preflight");
+  const body = JSON.parse(app.calls.requests[0].options.body);
+  assert.equal(body.accountId, identity.accountId);
+  assert.equal(body.recipient, identity.accountId);
+  assert.equal(body.amountYocto, TESTNET_SELF_TRANSFER_AMOUNT_YOCTO);
+  const details = JSON.parse(app.document.elements.get("#review-details").textContent);
+  assert.equal(details.sender, identity.accountId);
+  assert.equal(details.receiver, identity.accountId);
+  assert.equal(app.calls.signAndSendTransaction, 0);
+  await app.document.elements.get("#cancel-self-transfer").emit("click");
+});
+
+test("an unverified connection cannot obtain a review or invoke a wallet action", async () => {
+  const app = await makeSelfTransferApp({ result: await makeSelfTransferResult() });
+  app.wallet.getVerifiedIdentity = async () => { throw new Error("No verified session"); };
+  await app.document.elements.get("#prepare-self-transfer").emit("click");
+  assert.equal(app.calls.requests.length, 0);
+  assert.equal(app.document.elements.get("#transfer-review").hidden, true);
+  assert.equal(app.calls.signAndSendTransaction, 0);
 });
 
 for (const field of ["account_age_days", "previous_interactions"]) {
@@ -1066,7 +1223,7 @@ test("wallet resolution is not success until independent Testnet RPC verifies th
     result,
     walletResult,
     fetchImpl: async (url, options) => {
-      if (url === "/api/preflight") return { ok: true, async json() { return result; } };
+      if (url === "/api/self-transfer/preflight") return { ok: true, async json() { return result; } };
       rpcCalls.push({ url, request: JSON.parse(options.body) });
       return {
         ok: true,
@@ -1279,7 +1436,9 @@ test("an explicit Meteor USER_CANCELLED rejection is REJECTED and remains locked
 test("an unclassified wallet error remains UNKNOWN and is not retried", async () => {
   const app = await makeSelfTransferApp({
     result: await makeSelfTransferResult(),
-    walletError: new Error("Wallet request lost its response"),
+    walletError: Object.assign(new Error("Wallet prompt timed out before returning a transaction outcome"), {
+      name: "TimeoutError",
+    }),
   });
   await app.document.elements.get("#prepare-self-transfer").emit("click");
   await app.document.elements.get("#sign-self-transfer").emit("click");

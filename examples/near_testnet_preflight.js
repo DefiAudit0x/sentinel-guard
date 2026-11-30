@@ -81,13 +81,14 @@ function snapshotJsonObject(value, label) {
   }
 }
 
-function makeTransferIntent({ recipient, amountYocto, context = {} }) {
+function makeTransferIntent({ recipient, amountYocto, context = {}, walletIdentity }) {
   assertAccountId(recipient, "recipient");
   if (typeof amountYocto !== "string" || !DECIMAL_PATTERN.test(amountYocto)) {
     throw new TypeError(`amountYocto must be a canonical decimal string of at most ${MAX_AMOUNT_DIGITS} digits`);
   }
   const contextSnapshot = snapshotJsonObject(context, "context");
-  if (Object.hasOwn(contextSnapshot, "recipient") || Object.hasOwn(contextSnapshot, "amount_yocto")) {
+  if (Object.hasOwn(contextSnapshot, "recipient") || Object.hasOwn(contextSnapshot, "amount_yocto")
+    || Object.hasOwn(contextSnapshot, "wallet_identity")) {
     throw new TypeError("context must not override recipient or amount_yocto");
   }
   const reservedField = RESERVED_CONTEXT_FIELDS.find((field) => Object.hasOwn(contextSnapshot, field));
@@ -101,6 +102,7 @@ function makeTransferIntent({ recipient, amountYocto, context = {} }) {
       recipient,
       amount_yocto: amountYocto,
       ...contextSnapshot,
+      ...(walletIdentity === undefined ? {} : { wallet_identity: snapshotJsonObject(walletIdentity, "wallet identity") }),
     },
   });
 }
@@ -242,6 +244,7 @@ async function preflightTestnetNativeTransfer({
   amountYocto,
   context = {},
   accountId,
+  walletIdentity,
   requestId = randomUUID(),
   fetchImpl = globalThis.fetch,
   adapterRunner,
@@ -253,7 +256,15 @@ async function preflightTestnetNativeTransfer({
 }) {
   if (typeof requireCodeIntegrity !== "boolean") throw new TypeError("requireCodeIntegrity must be a boolean");
   const codeIntegrityRequired = requireCodeIntegrity || process.env[CODE_HASH_BASELINES_ENV_VAR] !== undefined;
-  const intent = makeTransferIntent({ recipient, amountYocto, context });
+  if (walletIdentity !== undefined && (!isPlainObject(walletIdentity)
+    || Object.keys(walletIdentity).length !== 3 || walletIdentity.network !== "testnet"
+    || walletIdentity.accountId !== accountId || recipient !== accountId
+    || typeof walletIdentity.publicKey !== "string"
+    || !/^ed25519:[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(walletIdentity.publicKey)
+    || amountYocto !== "1000000000000000000000")) {
+    throw new Error("Verified identity must bind the exact Testnet self-transfer.");
+  }
+  const intent = makeTransferIntent({ recipient, amountYocto, context, walletIdentity });
   if (!connector || typeof connector !== "object" || connector.network !== "testnet"
     || typeof connector.wallet !== "function") {
     throw new Error('connector must be a NEAR Connect instance configured with { network: "testnet" }');
@@ -371,6 +382,7 @@ async function preflightTestnetNativeTransfer({
 
 module.exports = {
   CODE_HASH_BASELINES_ENV_VAR,
+  callTestnetRpc,
   EMPTY_CODE_HASH,
   RPC_TIMEOUT_MS,
   TESTNET_RPC_URL,

@@ -32,7 +32,7 @@ jobs:
       - name: Install Python test dependency
         run: |
           python -m venv .venv
-          .venv/bin/python -m pip install --upgrade pip pytest
+          .venv/bin/python -m pip install -r requirements-test.txt
 
       - name: Install Node dependencies
         run: npm ci

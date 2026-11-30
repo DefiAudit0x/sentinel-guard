@@ -2,7 +2,7 @@ import {
   assertSelfTransferSigningBoundary,
   createSelfTransferReview,
   summarizeRiskContext,
-  TESTNET_SELF_TRANSFER_ACCOUNT,
+  assertVerifiedIdentity,
   TESTNET_SELF_TRANSFER_AMOUNT_NEAR,
   TESTNET_SELF_TRANSFER_AMOUNT_YOCTO,
 } from "./self_transfer.mjs";
@@ -93,6 +93,7 @@ export function mountUI({
     throw new TypeError("Review expiry and preflight timeout timers are required.");
   }
   const connectButton = document.querySelector("#connect-wallet");
+  const verifyWalletButton = document.querySelector("#verify-wallet");
   const accountSelect = document.querySelector("#account-select");
   const walletStatus = document.querySelector("#wallet-status");
   const form = document.querySelector("#preflight-form");
@@ -152,6 +153,7 @@ export function mountUI({
 
   const updateButtons = () => {
     connectButton.disabled = !canConnect || busy || connected;
+    if (verifyWalletButton) verifyWalletButton.disabled = busy || !connected || walletOutcomeRequiresVerification;
     preflightButton.disabled = busy || !connected;
     prepareSelfTransferButton.disabled = busy || !connected || !isLifecycleActive()
       || walletOutcomeRequiresVerification;
@@ -351,6 +353,20 @@ export function mountUI({
     }
   });
 
+  verifyWalletButton?.addEventListener("click", async () => {
+    if (busy || !connected || walletOutcomeRequiresVerification) return;
+    discardReview("Wallet ownership verification requires a fresh transfer review afterwards.");
+    setBusy(true);
+    try {
+      if (typeof wallet?.authenticate !== "function") throw new Error("Meteor ownership verification is unavailable.");
+      const identity = await wallet.authenticate();
+      assertVerifiedIdentity(identity, accountSelect.value);
+      setText(walletStatus, `Verified NEAR Testnet wallet: ${identity.accountId}. No transaction was authorized.`);
+    } catch (error) {
+      setText(walletStatus, error instanceof Error ? error.message : "Wallet verification failed.");
+    } finally { setBusy(false); }
+  });
+
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     if (busy || !connected) return;
@@ -457,18 +473,19 @@ export function mountUI({
       }
       const savedTestnetAccounts = normalizeAccounts(await wallet.getAccounts({ network: "testnet" }));
       assertUiSnapshotCurrent();
-      const sender = savedTestnetAccounts.find((account) => account.accountId === TESTNET_SELF_TRANSFER_ACCOUNT);
-      if (!sender || uiSnapshot.accountId !== sender.accountId) {
-        throw new Error(`Select ${TESTNET_SELF_TRANSFER_ACCOUNT} from Meteor SDK's saved Testnet account record first.`);
-      }
+      const identity = await wallet.getVerifiedIdentity();
+      assertUiSnapshotCurrent();
+      assertVerifiedIdentity(identity, uiSnapshot.accountId);
+      const sender = savedTestnetAccounts.find((account) => account.accountId === identity.accountId);
+      if (!sender) throw new Error("The verified account is absent from Meteor SDK's Testnet account record.");
 
-      // The server uses accountId only for read-only RPC; this saved record is not a live ownership check.
-      const { response, result } = await fetchPreflight("/api/preflight", {
+      const { response, result } = await fetchPreflight("/api/self-transfer/preflight", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
+          network: "testnet",
           accountId: sender.accountId,
-          recipient: TESTNET_SELF_TRANSFER_ACCOUNT,
+          recipient: identity.accountId,
           amountYocto: TESTNET_SELF_TRANSFER_AMOUNT_YOCTO,
           context,
         }),
@@ -482,6 +499,7 @@ export function mountUI({
       const nextReview = await createSelfTransferReview({
         result,
         senderAccountId: sender.accountId,
+        verifiedIdentity: identity,
         context,
         now: clock(),
         clock,

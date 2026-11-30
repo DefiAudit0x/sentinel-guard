@@ -1,3 +1,8 @@
+// Historical fixture/read-only compatibility only; never an authorization identity.
+import { canonicalJson, walletOwnershipMessage } from "../shared/wallet_protocol.mjs";
+
+export { walletOwnershipMessage };
+
 export const TESTNET_SELF_TRANSFER_ACCOUNT = "defiaudit0x.testnet";
 export const TESTNET_SELF_TRANSFER_AMOUNT_YOCTO = "1000000000000000000000";
 export const TESTNET_SELF_TRANSFER_AMOUNT_NEAR = "0.001";
@@ -23,20 +28,15 @@ function exactKeys(value, keys) {
     && keys.every((key) => Object.hasOwn(value, key));
 }
 
-function canonicalJson(value) {
-  if (value === null || typeof value === "string" || typeof value === "boolean") {
-    return JSON.stringify(value);
+export function assertVerifiedIdentity(identity, accountId) {
+  if (!exactKeys(identity, ["network", "accountId", "publicKey"])
+    || identity.network !== NETWORK || typeof identity.accountId !== "string"
+    || identity.accountId.length < 2 || identity.accountId.length > 64
+    || !ACCOUNT_ID_PATTERN.test(identity.accountId) || identity.accountId !== accountId
+    || typeof identity.publicKey !== "string"
+    || !/^ed25519:[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(identity.publicKey)) {
+    throw new Error("A consistent verified Testnet wallet identity is required.");
   }
-  if (typeof value === "number") {
-    if (!Number.isFinite(value)) throw new TypeError("Canonical JSON cannot contain a non-finite number.");
-    return JSON.stringify(value);
-  }
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
-  if (isPlainObject(value)) {
-    const keys = Object.keys(value).sort();
-    return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(",")}}`;
-  }
-  throw new TypeError("Guarded intent must contain only plain JSON values.");
 }
 
 async function sha256Hex(value, cryptoObject = globalThis.crypto) {
@@ -103,9 +103,9 @@ function isCodeHash(value) {
   return leadingZeroes + Math.ceil(hex.length / 2) === 32;
 }
 
-function validateCodeCheck(check) {
+function validateCodeCheck(check, accountId) {
   if (!exactKeys(check, ["status", "network", "accountId", "codeHash", "baselineHash"])
-    || check.network !== NETWORK || check.accountId !== TESTNET_SELF_TRANSFER_ACCOUNT
+    || check.network !== NETWORK || check.accountId !== accountId
     || !isCodeHash(check.codeHash)) {
     throw new Error("Guarded recipient code check is invalid.");
   }
@@ -115,27 +115,31 @@ function validateCodeCheck(check) {
   throw new Error("Guarded recipient code check does not permit this review.");
 }
 
-function validateGuardedIntent(intent, context) {
+function validateGuardedIntent(intent, context, identity) {
+  assertVerifiedIdentity(identity, identity?.accountId);
   if (!exactKeys(intent, ["action", "resource", "transaction"])
     || intent.action !== "transfer"
-    || intent.resource !== TESTNET_SELF_TRANSFER_ACCOUNT
+    || intent.resource !== identity.accountId
     || !isPlainObject(intent.transaction)) {
     throw new Error("Guarded result does not describe the exact testnet self-transfer.");
   }
   const transaction = intent.transaction;
-  const expectedKeys = ["recipient", "amount_yocto", "recipient_code_check", ...Object.keys(context)];
+  const expectedKeys = ["recipient", "amount_yocto", "recipient_code_check", "wallet_identity", ...Object.keys(context)];
   if (Object.keys(transaction).length !== expectedKeys.length
     || !expectedKeys.every((key) => Object.hasOwn(transaction, key))) {
     throw new Error("Guarded transaction fields differ from the submitted intent.");
   }
-  if (transaction.recipient !== TESTNET_SELF_TRANSFER_ACCOUNT
+  if (transaction.recipient !== identity.accountId
     || transaction.amount_yocto !== TESTNET_SELF_TRANSFER_AMOUNT_YOCTO) {
     throw new Error("Guarded receiver or amount does not match the fixed transfer.");
+  }
+  if (canonicalJson(transaction.wallet_identity) !== canonicalJson(identity)) {
+    throw new Error("Guarded wallet identity differs from the verified connection.");
   }
   for (const [key, value] of Object.entries(context)) {
     if (transaction[key] !== value) throw new Error("Guarded risk context differs from the reviewed request.");
   }
-  validateCodeCheck(transaction.recipient_code_check);
+  validateCodeCheck(transaction.recipient_code_check, identity.accountId);
 }
 
 function bindingMaterial(requestId, intentHash, expiresAt, monotonicCreatedAt, monotonicExpiresAt, signingParams) {
@@ -157,8 +161,8 @@ function bindingMaterial(requestId, intentHash, expiresAt, monotonicCreatedAt, m
 function validateSigningParams(signingParams, intent) {
   if (!exactKeys(signingParams, ["network", "signerId", "receiverId", "actions"])
     || signingParams.network !== NETWORK
-    || signingParams.signerId !== TESTNET_SELF_TRANSFER_ACCOUNT
-    || signingParams.receiverId !== TESTNET_SELF_TRANSFER_ACCOUNT
+    || signingParams.signerId !== intent.transaction.wallet_identity?.accountId
+    || signingParams.receiverId !== signingParams.signerId
     || !Array.isArray(signingParams.actions)
     || signingParams.actions.length !== 1) {
     throw new Error("Signing payload does not match the fixed Testnet self-transfer.");
@@ -179,6 +183,7 @@ function validateSigningParams(signingParams, intent) {
 export async function createSelfTransferReview({
   result,
   senderAccountId,
+  verifiedIdentity,
   context = {},
   now = Date.now(),
   clock = () => Date.now(),
@@ -196,10 +201,8 @@ export async function createSelfTransferReview({
   if (!Number.isFinite(monotonicExpiresAt) || monotonicExpiresAt <= monotonicCreatedAt) {
     throw new TypeError("The monotonic review deadline is invalid; transfer review is blocked.");
   }
-  if (senderAccountId !== TESTNET_SELF_TRANSFER_ACCOUNT
-    || typeof senderAccountId !== "string" || !ACCOUNT_ID_PATTERN.test(senderAccountId)) {
-    throw new Error("The connected Testnet account is not the fixed self-transfer account.");
-  }
+  assertVerifiedIdentity(verifiedIdentity, senderAccountId);
+  const identity = freezeRecursively(clonePlainJson(verifiedIdentity, "Verified wallet identity"));
   const contextSnapshot = validateContext(context);
   if (!isPlainObject(result)
     || result.mode !== "TESTNET_PREFLIGHT_READ_ONLY"
@@ -222,7 +225,7 @@ export async function createSelfTransferReview({
   }
 
   const guardedIntent = freezeRecursively(clonePlainJson(result.intent, "Guarded intent"));
-  validateGuardedIntent(guardedIntent, contextSnapshot);
+  validateGuardedIntent(guardedIntent, contextSnapshot, identity);
   if (canonicalJson(result.recipientCodeCheck) !== canonicalJson(guardedIntent.transaction.recipient_code_check)) {
     throw new Error("Displayed recipient code check differs from the guarded intent.");
   }
@@ -267,6 +270,7 @@ export async function createSelfTransferReview({
     requestId,
     intentHash,
     guardedIntent,
+    verifiedIdentity: identity,
     context: freezeRecursively(contextSnapshot),
     signingParams,
     balanceYocto: result.account.balanceYocto,
@@ -285,6 +289,7 @@ export async function assertSelfTransferReviewIntegrity(review, cryptoObject = g
     || !Object.isFrozen(review.guardedIntent?.transaction)
     || !Object.isFrozen(review.guardedIntent?.transaction?.recipient_code_check)
     || !Object.isFrozen(review.context)
+    || !Object.isFrozen(review.verifiedIdentity)
     || !Object.isFrozen(review.signingParams) || !Object.isFrozen(review.signingParams.actions)
     || !Object.isFrozen(review.signingParams.actions[0])
     || !Object.isFrozen(review.signingParams.actions[0]?.params)) {
@@ -296,7 +301,7 @@ export async function assertSelfTransferReviewIntegrity(review, cryptoObject = g
     throw new Error("Transfer review identity is malformed.");
   }
   const context = validateContext(review.context);
-  validateGuardedIntent(review.guardedIntent, context);
+  validateGuardedIntent(review.guardedIntent, context, review.verifiedIdentity);
   if (await sha256Hex(review.guardedIntent, cryptoObject) !== review.intentHash) {
     throw new Error("Guarded intent changed after review.");
   }
@@ -323,6 +328,7 @@ export async function assertSelfTransferSigningBoundary({
 }) {
   if (connector?.network !== NETWORK) throw new Error("The connected wallet is not on NEAR Testnet.");
   if (!wallet || typeof wallet.getAccounts !== "function"
+    || typeof wallet.getVerifiedIdentity !== "function"
     || typeof wallet.signAndSendTransaction !== "function") {
     throw new Error("The connected wallet cannot provide the required Testnet transfer API.");
   }
@@ -373,6 +379,11 @@ export async function assertSelfTransferSigningBoundary({
   if (!Array.isArray(savedTestnetAccounts)
     || !savedTestnetAccounts.some((account) => account && account.accountId === review.signingParams.signerId)) {
     throw new Error("The exact Testnet sender is no longer in Meteor SDK's saved account record; this is not a live ownership check.");
+  }
+  const identity = await wallet.getVerifiedIdentity();
+  assertVerifiedIdentity(identity, review.signingParams.signerId);
+  if (canonicalJson(identity) !== canonicalJson(review.verifiedIdentity)) {
+    throw new Error("Verified wallet identity changed after review.");
   }
   assertMonotonicReviewActive();
   assertWallReviewActive();

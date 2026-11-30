@@ -14,6 +14,8 @@ import {
 } from "../ui/self_transfer.mjs";
 
 const transactionHash = "1".repeat(32);
+const verifiedIdentity = { network: "testnet", accountId: TESTNET_SELF_TRANSFER_ACCOUNT,
+  publicKey: `ed25519:${"1".repeat(32)}` };
 
 function canonicalJson(value) {
   if (value === null || typeof value !== "object") return JSON.stringify(value);
@@ -23,6 +25,7 @@ function canonicalJson(value) {
 const intent = {
   action: "transfer", resource: TESTNET_SELF_TRANSFER_ACCOUNT,
   transaction: {
+    wallet_identity: verifiedIdentity,
     recipient: TESTNET_SELF_TRANSFER_ACCOUNT, amount_yocto: TESTNET_SELF_TRANSFER_AMOUNT_YOCTO,
     recipient_code_check: {
       status: "NOT_APPLICABLE", network: "testnet", accountId: TESTNET_SELF_TRANSFER_ACCOUNT,
@@ -31,6 +34,7 @@ const intent = {
   },
 };
 const review = await createSelfTransferReview({
+  verifiedIdentity,
   senderAccountId: TESTNET_SELF_TRANSFER_ACCOUNT,
   now: 1_700_000_000_000,
   clock: () => 1_700_000_000_000,
@@ -174,6 +178,37 @@ test("RPC timeout aborts the one verification request and returns UNKNOWN", asyn
   assert.match(verified.message, /UNKNOWN/);
 });
 
+test("transaction-not-found RPC responses remain UNKNOWN and are not retried", async () => {
+  for (const message of ["Transaction not found", "Unknown transaction"]) {
+    let calls = 0;
+    const verified = await verifySelfTransferOutcome({
+      walletResult: walletOutcome(),
+      fetchImpl: async () => {
+        calls += 1;
+        return { ok: true, status: 200, async json() {
+          return { jsonrpc: "2.0", id: "sentinel-guard-transaction-verification",
+            error: { code: -32000, message } };
+        } };
+      },
+    });
+    assert.equal(verified.state, "UNKNOWN");
+    assert.equal(verified.transactionHash, transactionHash);
+    assert.equal(calls, 1);
+  }
+});
+
+test("a transaction not yet finalized remains UNKNOWN after one finalized-RPC request", async () => {
+  let calls = 0;
+  const verified = await verifySelfTransferOutcome({
+    walletResult: walletOutcome(),
+    fetchImpl: async (...args) => { calls += 1; return rpcFetch(rpcExecution({
+      final_execution_status: "EXECUTED_OPTIMISTIC",
+    }))(...args); },
+  });
+  assert.equal(verified.state, "UNKNOWN");
+  assert.equal(calls, 1);
+});
+
 test("outcome verification keeps the original intent binding after the signing deadline", async () => {
   assert.ok(review.expiresAt < Date.now());
   const verified = await verifySelfTransferOutcome({ walletResult: walletOutcome(), fetchImpl: rpcFetch(rpcExecution()) });
@@ -255,6 +290,10 @@ for (const [label, change] of [
   ["wrong receiver", { transaction: { ...rpcExecution().transaction, receiver_id: "other.testnet" } }],
   ["wrong amount", { transaction: { ...rpcExecution().transaction, actions: [{ Transfer: { deposit: "1" } }] } }],
   ["incorrect action", { transaction: { ...rpcExecution().transaction, actions: [{ FunctionCall: {} }] } }],
+  ["extra action data", { transaction: { ...rpcExecution().transaction, actions: [{ Transfer: {
+    deposit: TESTNET_SELF_TRANSFER_AMOUNT_YOCTO, memo: "unexpected",
+  } }] } }],
+  ["conflicting transaction outcome ID", { transaction_outcome: { id: "2".repeat(32) } }],
 ]) {
   test(`${label} in finalized RPC result returns NEEDS REVIEW`, async () => {
     const verified = await verifySelfTransferOutcome({
@@ -267,9 +306,14 @@ for (const [label, change] of [
 }
 
 test("a finalized matching transaction failure is shown as FAILED, never VERIFIED", async () => {
+  let calls = 0;
   const verified = await verifySelfTransferOutcome({
     walletResult: walletOutcome(),
-    fetchImpl: rpcFetch(rpcExecution({ status: { Failure: { error_type: "MockFailure", error_message: "mock" } } })),
+    fetchImpl: async (...args) => {
+      calls += 1;
+      return rpcFetch(rpcExecution({ status: { Failure: { error_type: "MockFailure", error_message: "mock" } } }))(...args);
+    },
   });
   assert.equal(verified.state, "FAILED");
+  assert.equal(calls, 1);
 });

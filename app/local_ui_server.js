@@ -5,6 +5,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const { randomBytes, randomUUID } = require("node:crypto");
+const { createWalletIdentityService } = require("./wallet_identity.js");
 const {
   preflightTestnetNativeTransfer,
   TESTNET_RPC_URL,
@@ -53,12 +54,13 @@ const SECURITY_HEADERS = {
   ].join("; "),
 };
 
-function sendJson(response, status, value) {
+function sendJson(response, status, value, extraHeaders = {}) {
   const body = Buffer.from(JSON.stringify(value));
   response.writeHead(status, {
     ...SECURITY_HEADERS,
     "content-type": "application/json; charset=utf-8",
     "content-length": body.length,
+    ...extraHeaders,
   });
   response.end(body);
 }
@@ -85,16 +87,20 @@ function validateLocalRequest(request) {
   const amount = BigInt(request.amountYocto);
   if (amount <= 0n) throw new HttpError(400, "Amount must be greater than zero.");
   if (amount > MAX_AMOUNT_YOCTO) throw new HttpError(403, "Amount exceeds the local 0.1 NEAR cap.");
-  if (!request.context || Object.getPrototypeOf(request.context) !== Object.prototype
-    || Object.keys(request.context).some((key) => !CONTEXT_FIELDS.has(key))) {
+  validateLocalContext(request.context);
+  return request;
+}
+
+function validateLocalContext(context) {
+  if (!context || Object.getPrototypeOf(context) !== Object.prototype
+    || Object.keys(context).some((key) => !CONTEXT_FIELDS.has(key))) {
     throw new HttpError(400, "context may contain only previous_interactions and account_age_days.");
   }
-  for (const [key, value] of Object.entries(request.context)) {
+  for (const [key, value] of Object.entries(context)) {
     if (!Number.isSafeInteger(value) || value < 0) {
       throw new HttpError(400, `${key} must be a non-negative safe integer.`);
     }
   }
-  return request;
 }
 
 async function readJsonBody(request) {
@@ -161,14 +167,63 @@ function createLocalUiServer({
   fetchImpl = globalThis.fetch,
   staticRoot = DEFAULT_STATIC_ROOT,
   policyPath,
+  clock,
 } = {}) {
   const root = path.resolve(staticRoot);
+  const walletIdentityService = createWalletIdentityService({ fetchImpl, clock });
   if (policyPath !== undefined) assertPrivatePolicyPath(policyPath, root);
   return http.createServer(async (request, response) => {
     try {
       assertLoopbackRequest(request);
       const host = request.headers.host;
       const requestUrl = new URL(request.url || "/", `http://${host}`);
+      if (request.method === "POST" && requestUrl.pathname === "/api/wallet/challenge") {
+        const body = await readJsonBody(request);
+        if (!body || Object.getPrototypeOf(body) !== Object.prototype || Object.keys(body).length !== 1
+          || typeof body.accountId !== "string") {
+          throw new HttpError(400, "Challenge request must contain only the connected Testnet account ID.");
+        }
+        let result;
+        try { result = await walletIdentityService.challenge(request, body.accountId); }
+        catch { throw new HttpError(403, "Wallet challenge origin or account is not approved."); }
+        return sendJson(response, 200, result.body, { "set-cookie": result.cookie });
+      }
+      if (request.method === "POST" && requestUrl.pathname === "/api/wallet/verify") {
+        const proof = await readJsonBody(request);
+        let result;
+        try { result = await walletIdentityService.authenticate(request, proof); }
+        catch { throw new HttpError(401, "Wallet ownership verification failed."); }
+        return sendJson(response, 200, result.body, { "set-cookie": result.cookie });
+      }
+      if (request.method === "GET" && requestUrl.pathname === "/api/wallet/session") {
+        try { return sendJson(response, 200, await walletIdentityService.identity(request)); }
+        catch { throw new HttpError(401, "A current verified Testnet wallet session is required."); }
+      }
+      if (request.method === "POST" && requestUrl.pathname === "/api/self-transfer/preflight") {
+        const body = await readJsonBody(request);
+        let identity;
+        try { identity = await walletIdentityService.identity(request); }
+        catch { throw new HttpError(401, "A current verified Testnet wallet session is required."); }
+        if (!body || Object.getPrototypeOf(body) !== Object.prototype || Object.keys(body).length !== 5
+          || body.network !== "testnet" || body.accountId !== identity.accountId
+          || body.recipient !== identity.accountId || body.amountYocto !== "1000000000000000000000"
+          || !Object.hasOwn(body, "context")) {
+          throw new HttpError(403, "Only one native 0.001 NEAR Testnet self-transfer for the verified wallet is allowed.");
+        }
+        // Reuse the existing context validation without changing its allow-list or risk semantics.
+        validateLocalContext(body.context);
+        const result = await preflight({
+          connector: { network: "testnet", async wallet() {
+            return { async getAccounts() { return [{ accountId: identity.accountId }]; } };
+          } },
+          accountId: identity.accountId, recipient: identity.accountId, amountYocto: body.amountYocto,
+          walletIdentity: identity, context: body.context, requestId: randomUUID(),
+          fetchImpl, adapterRunner, policyAdapterRunner,
+        });
+        const current = await walletIdentityService.identity(request);
+        if (current !== identity) throw new HttpError(401, "Verified wallet identity changed during preflight.");
+        return sendJson(response, 200, result);
+      }
       if (request.method === "POST" && requestUrl.pathname === "/api/preflight") {
         const intent = validateLocalRequest(await readJsonBody(request));
         const connector = {

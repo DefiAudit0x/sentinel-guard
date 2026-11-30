@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "default": "deny",
+  "allowed_recipients": [
+    "sg-stage-a-20261129-aa8dd2db.testnet"
+  ],
+  "max_amount_yocto": "1000000000000000000000"
+}

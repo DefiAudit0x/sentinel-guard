@@ -1,21 +1,25 @@
 import { actionCreators } from "@near-js/transactions";
 import { mountUI } from "./controller.mjs";
 import {
-  TESTNET_SELF_TRANSFER_ACCOUNT,
+  assertVerifiedIdentity,
+  walletOwnershipMessage,
   TESTNET_SELF_TRANSFER_AMOUNT_YOCTO,
   SELF_TRANSFER_REVIEW_TTL_MS,
 } from "./self_transfer.mjs";
 
 export const METEOR_TESTNET_TARGET = Object.freeze({ blockchain: "near", network: "testnet" });
-const SELF_TRANSFER_SIGNING_PARAMS = Object.freeze({
-  network: "testnet",
-  signerId: TESTNET_SELF_TRANSFER_ACCOUNT,
-  receiverId: TESTNET_SELF_TRANSFER_ACCOUNT,
-  actions: Object.freeze([Object.freeze({
-    type: "Transfer",
-    params: Object.freeze({ deposit: TESTNET_SELF_TRANSFER_AMOUNT_YOCTO }),
-  })]),
-});
+const AUTHENTICATED_PROXY_ORIGIN = "https://defiaudit.loc.cc";
+
+function isLocalDevelopmentOrigin(origin) {
+  try {
+    const parsed = new URL(origin);
+    const port = Number(parsed.port);
+    return parsed.origin === origin && parsed.protocol === "http:" && parsed.hostname === "127.0.0.1"
+      && port >= 1 && port <= 65535;
+  } catch {
+    return false;
+  }
+}
 
 function isAccountForTarget(account, accountId) {
   const identifier = account?.identifier;
@@ -34,9 +38,9 @@ function exactKeys(value, keys) {
 
 function assertFixedTransferParams(params) {
   if (!exactKeys(params, ["network", "signerId", "receiverId", "actions"])
-    || params.network !== SELF_TRANSFER_SIGNING_PARAMS.network
-    || params.signerId !== SELF_TRANSFER_SIGNING_PARAMS.signerId
-    || params.receiverId !== SELF_TRANSFER_SIGNING_PARAMS.receiverId
+    || params.network !== "testnet"
+    || typeof params.signerId !== "string"
+    || params.receiverId !== params.signerId
     || !Array.isArray(params.actions) || params.actions.length !== 1) {
     throw new Error("Only the fixed reviewed Testnet self-transfer can be requested.");
   }
@@ -55,6 +59,7 @@ export function createMeteorConnectAdapter({
   transferActionCreators = actionCreators,
   clock = () => Date.now(),
   monotonicClock = () => globalThis.performance?.now?.(),
+  fetchImpl = globalThis.fetch,
 }) {
   if (typeof MeteorConnect !== "function") {
     throw new TypeError("The Meteor SDK did not provide MeteorConnect.");
@@ -65,13 +70,27 @@ export function createMeteorConnectAdapter({
   if (typeof clock !== "function") throw new TypeError("A wall review clock is required.");
   if (typeof monotonicClock !== "function") throw new TypeError("A monotonic review clock is required.");
   const originUrl = windowObject?.location?.origin;
-  if (typeof originUrl !== "string" || !/^https?:\/\//.test(originUrl)) {
-    throw new TypeError("A browser origin is required for Meteor SDK identity.");
+  if (typeof originUrl !== "string"
+    || (originUrl !== AUTHENTICATED_PROXY_ORIGIN && !isLocalDevelopmentOrigin(originUrl))) {
+    throw new TypeError("The browser origin is not an approved Sentinel Guard application origin.");
   }
 
   const meteorConnect = new MeteorConnect();
   let initializePromise = null;
   let signedInIdentifier = null;
+  let verifiedIdentity = null;
+  const requestIdentity = async (url, body) => {
+    const response = await fetchImpl(url, {
+      method: body === undefined ? "GET" : "POST",
+      credentials: "same-origin",
+      headers: { "content-type": "application/json" },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    const value = await response.json();
+    if (!response.ok) throw new Error("Server wallet ownership verification failed.");
+    return value;
+  };
 
   const initialize = () => {
     if (!initializePromise) {
@@ -129,6 +148,50 @@ export function createMeteorConnectAdapter({
   };
 
   const wallet = {
+    async authenticate() {
+      verifiedIdentity = null;
+      const account = await getStoredSignedInAccount();
+      if (!account) throw new Error("A signed-in Testnet account is required.");
+      const challenge = await requestIdentity("/api/wallet/challenge", { accountId: signedInIdentifier.accountId });
+      if (!exactKeys(challenge, ["id", "accountId", "recipient", "audience", "network", "chainId",
+        "purpose", "nonce", "expiresAt", "message"])
+        || challenge.accountId !== signedInIdentifier.accountId || challenge.network !== "testnet"
+        || challenge.chainId !== "testnet" || challenge.purpose !== "wallet-ownership-verification"
+        || challenge.audience !== originUrl || challenge.recipient !== new URL(originUrl).host
+        || typeof challenge.nonce !== "string" || !/^[A-Za-z0-9+/]{43}=$/.test(challenge.nonce)
+        || typeof challenge.id !== "string" || !/^[0-9a-f]{64}$/.test(challenge.id)
+        || challenge.message !== walletOwnershipMessage(challenge)
+        || !Number.isSafeInteger(challenge.expiresAt) || clock() >= challenge.expiresAt) {
+        throw new Error("Invalid Testnet wallet ownership challenge.");
+      }
+      const action = await meteorConnect.createAction({
+        id: "near::sign_message",
+        input: { target: signedInIdentifier, messageParams: {
+          message: challenge.message, recipient: challenge.recipient,
+          nonce: Uint8Array.from(atob(challenge.nonce), (character) => character.charCodeAt(0)),
+        } },
+      });
+      const proof = await action.promptForExecution();
+      if (proof?.accountId !== signedInIdentifier.accountId || !await getStoredSignedInAccount()) {
+        throw new Error("Wallet account changed during ownership verification.");
+      }
+      const identity = await requestIdentity("/api/wallet/verify", {
+        challengeId: challenge.id, accountId: proof.accountId, publicKey: proof.publicKey, signature: proof.signature,
+      });
+      assertVerifiedIdentity(identity, signedInIdentifier.accountId);
+      verifiedIdentity = Object.freeze({ ...identity });
+      return verifiedIdentity;
+    },
+    async getVerifiedIdentity() {
+      if (!await getStoredSignedInAccount()) {
+        throw new Error("Verify the connected Testnet wallet ownership first.");
+      }
+      const identity = await requestIdentity("/api/wallet/session");
+      assertVerifiedIdentity(identity, signedInIdentifier.accountId);
+      if (verifiedIdentity && identity.publicKey !== verifiedIdentity.publicKey) throw new Error("Verified wallet key changed.");
+      verifiedIdentity ??= Object.freeze({ ...identity });
+      return verifiedIdentity;
+    },
     async getAccounts({ network } = {}) {
       if (network !== METEOR_TESTNET_TARGET.network || !signedInIdentifier) return [];
       const account = await getStoredSignedInAccount();
@@ -146,6 +209,10 @@ export function createMeteorConnectAdapter({
       if (!account || !isAccountForTarget(account, params.signerId)) {
         throw new Error("The signed-in NEAR Testnet account is no longer available in Meteor SDK storage.");
       }
+      await wallet.getVerifiedIdentity();
+      assertReviewDeadline(reviewDeadline);
+      assertFixedTransferParams(params);
+      if (params.signerId !== signedInIdentifier.accountId) throw new Error("The signed-in wallet account changed.");
       const action = await meteorConnect.createAction({
         id: "near::sign_transactions",
         input: {
@@ -162,6 +229,8 @@ export function createMeteorConnectAdapter({
         },
       });
       assertReviewDeadline(reviewDeadline);
+      await wallet.getVerifiedIdentity();
+      assertReviewDeadline(reviewDeadline);
       const promptForExecution = action?.promptForExecution;
       if (typeof promptForExecution !== "function") {
         throw new Error("Meteor SDK transaction action does not expose a wallet prompt.");
@@ -175,6 +244,8 @@ export function createMeteorConnectAdapter({
     network: METEOR_TESTNET_TARGET.network,
 
     async connect() {
+      verifiedIdentity = null;
+      signedInIdentifier = null;
       await initialize();
       const signInAction = await meteorConnect.createAction({
         id: "near::sign_in",
@@ -184,11 +255,11 @@ export function createMeteorConnectAdapter({
       if (!isAccountForTarget(account)) {
         throw new Error("Meteor did not return a NEAR Testnet account for ordinary sign-in.");
       }
-      signedInIdentifier = {
+      signedInIdentifier = Object.freeze({
         blockchain: account.identifier.blockchain,
         network: account.identifier.network,
         accountId: account.identifier.accountId,
-      };
+      });
       if (!await getStoredSignedInAccount()) {
         signedInIdentifier = null;
         throw new Error("Meteor SDK did not retain the signed-in Testnet account.");

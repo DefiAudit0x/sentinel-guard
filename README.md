@@ -85,7 +85,7 @@ Sentinel Guard addresses key attack vectors facing automated agents and NEAR app
 
 ## Requirements
 
-- Python 3.12 or newer
+- Python 3.12.x for the pinned verification environment
 - Node.js 20.19 or newer, or 22.12 or newer, and npm
 - No third-party Python packages are required to run the application; `pytest` is needed for the full test suite.
 
@@ -94,21 +94,23 @@ Sentinel Guard addresses key attack vectors facing automated agents and NEAR app
 ```bash
 git clone https://github.com/DefiAudit0x/sentinel-guard.git
 cd sentinel-guard
-python3 -m venv .venv
-.venv/bin/python -m pip install pytest
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -r requirements-test.txt
 npm ci
 ./scripts/verify.sh
 ```
 
-Use `python3` backed by Python 3.12 or newer and Node.js 20.19 or newer (or 22.12 or newer). `npm ci` installs the exact JavaScript dependencies from the lockfile. VS Code is configured to use `.venv/bin/python` and its built-in `unittest` support.
+Use Python 3.12.x to create the project `.venv`; the verification script rejects a different Python minor version. `requirements-test.txt` pins pytest and its required Python test dependencies separately from application/runtime dependencies. `npm ci` installs the exact JavaScript dependencies from the lockfile. VS Code is configured to use `.venv/bin/python` and its built-in `unittest` support.
 
 ## Run the tests
 
 After completing Quick start, you can run individual test suites:
 
 ```bash
+.venv/bin/python -m pip install -r requirements-test.txt
 .venv/bin/python -m pytest -q
 .venv/bin/python -m unittest discover -s tests -v
+.venv/bin/python -m compileall -q sentinel_guard tests
 node --test tests/guarded_agent_bridge.test.js tests/near_testnet_preflight.test.js
 npm run test:ui
 ```
@@ -125,7 +127,7 @@ From outside the project directory, invoke the script using the path to your loc
 /path/to/sentinel-guard/scripts/verify.sh
 ```
 
-The script finds the project root from its own location, uses the existing `.venv/bin/python`, runs the Node tests, and builds the UI bundle. It does not install dependencies or connect to the internet; `pytest` and the dependencies installed by `npm ci` must already be available.
+The script finds the project root from its own location, requires the project `.venv/bin/python` to be Python 3.12.x, runs pytest, unittest, all JavaScript tests, Python compilation, and whitespace checks. The production UI bundle is built into a fresh directory under `${TMPDIR:-/tmp}` rather than the repository. The script does not install dependencies; install the pinned Python test dependencies from `requirements-test.txt` and JavaScript dependencies with `npm ci` first.
 
 ## Example
 
@@ -224,7 +226,9 @@ This Quick Start configures the demo spending policy. A native `Transfer` does n
 
 The Connect button lazily loads the SDK and requests only `near::sign_in` for `{ blockchain: "near", network: "testnet" }` after an explicit click. It does not request a function-call key, a message signature, or a transaction during sign-in. SDK initialization uses `webpage_local_storage`; the Meteor Mobile bridge and its account-transfer/new-key-transfer surfaces are disabled, and there is no auto-connect. For later gates, the UI re-reads the exact signed-in Testnet account from Meteor SDK storage; the SDK does not expose the previous connector's live wallet-account-list query.
 
-The fixed-transfer path is separate from sign-in and accepts only one native self-transfer from `defiaudit0x.testnet` to itself for exactly `0.001` NEAR (`1000000000000000000000` yoctoNEAR). A local `ALLOW`, the exact result status/request ID/intent hash, a two-minute immutable review, and a separate second click are required; an untouched review closes automatically at its deadline. At the signing boundary, the UI rechecks the review binding and selected Testnet account, then sends one SDK `near::sign_transactions` action targeted to that account with `useFunctionCallKey: false`; the wallet must still show its own confirmation. After the request is handed to the wallet, the page cannot cancel an opened prompt and locks this fixed-transfer flow for the rest of the loaded page session. Check the wallet/Testnet outcome before reloading or trying again; reloading resets only this local UI state and does not establish what happened. The UI reads the exact Testnet account record saved by Meteor SDK, not a live wallet-account list; that record alone is not proof of current wallet ownership. The existing preflight remains read-only, and the local server's client-supplied account ID is not proof of ownership. This is a demonstration-only client-side gate, not production enforcement or a fee estimate. The SDK and wallet are third-party components and have not been audited here.
+The fixed-transfer path is separate from sign-in and requires an explicit NEP-413 proof tied to the verified Testnet account. The local development origin is `http://127.0.0.1:<port>`; the authenticated proxy origin is `https://defiaudit.loc.cc`. The server accepts only those configured application origins, derives the NEP-413 recipient from that origin, and includes the audience in the server-generated message signed by the wallet. The proxy must preserve the app's `sg_wallet_challenge` and `sg_wallet_session` cookies while removing dashboard credentials before forwarding; the temporary proxy configuration that strips every Cookie header cannot complete this session flow until that forwarding behavior is separately configured and authorized.
+
+After verification, the route accepts only one native self-transfer from the verified account to itself for exactly `0.001` NEAR (`1000000000000000000000` yoctoNEAR). A local `ALLOW`, the exact result status/request ID/intent hash, a two-minute immutable review, and a separate second click are required; an untouched review closes automatically at its deadline. At the signing boundary, the UI rechecks the review binding and selected Testnet account, then sends one SDK `near::sign_transactions` action targeted to that account with `useFunctionCallKey: false`; the wallet must still show its own confirmation. After the request is handed to the wallet, the page cannot cancel an opened prompt and locks this fixed-transfer flow for the rest of the loaded page session. Check the wallet/Testnet outcome before reloading or trying again; reloading resets only this local UI state and does not establish what happened. The UI reads the exact Testnet account record saved by Meteor SDK, not a live wallet-account list; that record alone is not proof of current wallet ownership. The existing preflight remains read-only, and the local server's client-supplied account ID is not proof of ownership. This is a demonstration-only client-side gate, not production enforcement or a fee estimate. The SDK and wallet are third-party components and have not been audited here.
 
 Only the unused `raw.githubusercontent.com` origin was removed from `connect-src` and `img-src`; `rpc.testnet.near.org` and every other security directive remain unchanged. No wildcard or new inline-script permission was added. UI tests mock the Meteor SDK, wallet action, policy results, and RPC responses. They do not contact Meteor or submit a transaction. **A live transfer has not been tested.** Run the UI tests with `npm run test:ui` or include them in `./scripts/verify.sh`. No public deployment is created.
 

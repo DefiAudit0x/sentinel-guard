@@ -30,6 +30,7 @@ _TRANSACTION_FIELDS = {
     "previous_interactions",
     "account_age_days",
     "recipient_code_check",
+    "wallet_identity",
 }
 _AMOUNT_PATTERN = re.compile(rf"(?:0|[1-9][0-9]{{0,{MAX_AMOUNT_DIGITS - 1}}})\Z")
 _ACCOUNT_ID_PATTERN = re.compile(r"[a-z0-9]+(?:[._-][a-z0-9]+)*\Z")
@@ -46,6 +47,22 @@ def _is_valid_account_id(value: object) -> bool:
         isinstance(value, str)
         and 2 <= len(value) <= 64
         and _ACCOUNT_ID_PATTERN.fullmatch(value) is not None
+    )
+
+
+def _valid_wallet_identity(transaction: dict[str, Any]) -> bool:
+    if "wallet_identity" not in transaction:
+        return True  # Generic read-only compatibility; never an ownership assertion.
+    identity = transaction["wallet_identity"]
+    return (
+        isinstance(identity, dict)
+        and set(identity) == {"network", "accountId", "publicKey"}
+        and identity["network"] == "testnet"
+        and _is_valid_account_id(identity["accountId"])
+        and identity["accountId"] == transaction.get("recipient")
+        and isinstance(identity["publicKey"], str)
+        and re.fullmatch(r"ed25519:[1-9A-HJ-NP-Za-km-z]{32,44}", identity["publicKey"]) is not None
+        and transaction.get("amount_yocto") == "1000000000000000000000"
     )
 
 # The Node bridge executes this file in isolated mode. Add only this project
@@ -274,7 +291,7 @@ def evaluate_request(
             request_id, intent_hash, SimulationStatus.INVALID_INPUT.value,
             "transaction must be an object with string keys",
         )
-    if set(transaction) - _TRANSACTION_FIELDS:
+    if set(transaction) - _TRANSACTION_FIELDS or not _valid_wallet_identity(transaction):
         return _empty_response(
             request_id, intent_hash, SimulationStatus.INVALID_INPUT.value,
             "unsupported transaction fields; contract calls and payload parsing are not supported",
@@ -372,7 +389,7 @@ def evaluate_policy_request(
         not isinstance(key, str) for key in transaction
     ):
         return invalid("transaction must be an object with string keys")
-    if set(transaction) - _TRANSACTION_FIELDS:
+    if set(transaction) - _TRANSACTION_FIELDS or not _valid_wallet_identity(transaction):
         return invalid(
             "unsupported transaction fields; contract calls and payload parsing are not supported"
         )
