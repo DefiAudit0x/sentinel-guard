@@ -217,10 +217,11 @@ The JSON adapter requires an explicit local policy file selected by `SENTINEL_GU
 The local browser app uses the official [`@meteorwallet/sdk`](https://www.npmjs.com/package/@meteorwallet/sdk) for Meteor wallet connection, alongside the separate read-only preflight and optional fixed Testnet transfer demonstration. After installing dependencies with `npm ci`, run from the repository root:
 
 ```bash
-SENTINEL_GUARD_POLICY_FILE="$PWD/examples/ui_demo_policy.json" npm run ui
+SENTINEL_GUARD_POLICY_FILE="$PWD/examples/ui_demo_policy.json" \
+SENTINEL_GUARD_EXPECTED_ACCOUNT_ID="owner-account.testnet" npm run ui
 ```
 
-Open `http://127.0.0.1:4173/`. The server binds only to loopback; it serves the built `dist/` assets and does not expose the configured policy file. If the default port is occupied, set `SENTINEL_GUARD_UI_PORT` to another local port. The policy path is read only from `SENTINEL_GUARD_POLICY_FILE` and must be outside the static UI directory. [`examples/ui_demo_policy.json`](examples/ui_demo_policy.json) is a public demo policy for the server's fixed `defiaudit0x.testnet` recipient and 0.1 NEAR cap; it is not a user's spending policy. The separate [`examples/test_policy.json`](examples/test_policy.json) remains bridge-test fixture data.
+Open `http://127.0.0.1:4173/`. The server binds only to loopback; it serves the built `dist/` assets and does not expose the configured policy file. If the default port is occupied, set `SENTINEL_GUARD_UI_PORT` to another local port. The policy path is read only from `SENTINEL_GUARD_POLICY_FILE` and must be outside the static UI directory. `SENTINEL_GUARD_EXPECTED_ACCOUNT_ID` is required for wallet ownership verification and is the trusted account pin; the browser cannot select or override it. [`examples/ui_demo_policy.json`](examples/ui_demo_policy.json) is a public demo policy for the server's fixed `defiaudit0x.testnet` recipient and 0.1 NEAR cap; it is not a user's spending policy. The separate [`examples/test_policy.json`](examples/test_policy.json) remains bridge-test fixture data.
 
 This Quick Start configures the demo spending policy. A native `Transfer` does not execute recipient code, so without an operator code-integrity requirement its code check is `NOT_APPLICABLE`, with no learned baseline. Account reads and final risk checks still run. Setting the baseline environment variable opts into the strict integrity policy described below; a missing or invalid required baseline still stops before RPC. Unknown history adds no points and is explicitly disclosed in results and review.
 

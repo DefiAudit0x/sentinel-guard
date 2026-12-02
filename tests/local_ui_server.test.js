@@ -8,7 +8,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { Readable } = require("node:stream");
 const test = require("node:test");
-const { authenticate, makeProofSigner } = require("./wallet_identity_fixture.js");
+const { authenticate, makeProofFixture, verifySyntheticWitness } = require("./wallet_identity_fixture.js");
 const STAGE_A_ACCOUNT = "sg-stage-a-20261129-aa8dd2db.testnet";
 const STAGE_A_POLICY_PATH = path.resolve(__dirname, "../policy-proposals/stage-a-20261129.json");
 const {
@@ -81,7 +81,8 @@ async function withRecipientBaseline(accountId, callback) {
 }
 
 async function withServer(options, callback) {
-  const server = createLocalUiServer(options);
+  const server = createLocalUiServer({ expectedAccountId: "defiaudit0x.testnet",
+    verifySignature: verifySyntheticWitness, ...options });
   await new Promise((resolve, reject) => {
     server.once("error", reject);
     server.listen(0, "127.0.0.1", resolve);
@@ -94,9 +95,9 @@ async function withServer(options, callback) {
 
 test("NEP-413 challenge recipient and signed audience bind the authenticated proxy application origin", async () => {
   const { fetchImpl } = rpcFetchStub();
-  await withServer({ fetchImpl }, async (base) => {
+  await withServer({ fetchImpl, expectedAccountId: "proxy-wallet.testnet" }, async (base) => {
     const accountId = "proxy-wallet.testnet";
-    const signer = makeProofSigner(accountId);
+    const signer = makeProofFixture(accountId);
     const auth = await authenticate(base, signer, {
       "x-forwarded-host": "defiaudit.loc.cc",
       "x-forwarded-proto": "https",
@@ -121,6 +122,39 @@ test("NEP-413 challenge recipient and signed audience bind the authenticated pro
   });
 });
 
+test("server expected-account configuration is authoritative before challenge issuance", async () => {
+  const { fetchImpl } = rpcFetchStub();
+  await withServer({ fetchImpl, expectedAccountId: "owner-pinned.testnet" }, async (base) => {
+    const config = await fetch(`${base}/api/wallet/config`);
+    assert.equal(config.status, 200);
+    assert.deepEqual(await config.json(), { expectedAccountId: "owner-pinned.testnet" });
+    const wrong = await fetch(`${base}/api/wallet/challenge`, {
+      method: "POST", headers: { "content-type": "application/json", origin: base },
+      body: JSON.stringify({ accountId: "other.testnet" }),
+    });
+    assert.equal(wrong.status, 403);
+    const right = await fetch(`${base}/api/wallet/challenge`, {
+      method: "POST", headers: { "content-type": "application/json", origin: base },
+      body: JSON.stringify({ accountId: "owner-pinned.testnet" }),
+    });
+    assert.equal(right.status, 200);
+  });
+});
+
+test("missing or malformed expected-account configuration fails closed at the server boundary", async () => {
+  for (const expectedAccountId of [null, "Bad.TESTNET"]) {
+    await withServer({ expectedAccountId }, async (base) => {
+      const config = await fetch(`${base}/api/wallet/config`);
+      assert.equal(config.status, 503);
+      const challenge = await fetch(`${base}/api/wallet/challenge`, {
+        method: "POST", headers: { "content-type": "application/json", origin: base },
+        body: JSON.stringify({ accountId: "defiaudit0x.testnet" }),
+      });
+      assert.equal(challenge.status, 403);
+    });
+  }
+});
+
 test("wallet challenges reject unapproved forwarded origins", async () => {
   await withServer({}, async (base) => {
     const response = await fetch(`${base}/api/wallet/challenge`, {
@@ -135,14 +169,14 @@ test("wallet challenges reject unapproved forwarded origins", async () => {
 
 test("wallet proof POSTs require Origin while same-origin session GETs allow browsers to omit it", async () => {
   const { fetchImpl } = rpcFetchStub();
-  await withServer({ fetchImpl }, async (base) => {
+  await withServer({ fetchImpl, expectedAccountId: "browser-wallet.testnet" }, async (base) => {
     const missingOrigin = await fetch(`${base}/api/wallet/challenge`, {
       method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ accountId: "browser-wallet.testnet" }),
     });
     assert.equal(missingOrigin.status, 403);
 
-    const auth = await authenticate(base, makeProofSigner("browser-wallet.testnet"));
+    const auth = await authenticate(base, makeProofFixture("browser-wallet.testnet"));
     const session = await fetch(`${base}/api/wallet/session`, { headers: { cookie: auth.cookie } });
     assert.equal(session.status, 200);
     assert.deepEqual(await session.json(), auth.identity);
@@ -608,11 +642,11 @@ test("authenticated dynamic and legacy Testnet accounts bind policy, canonical i
     delete process.env[CODE_HASH_BASELINES_ENV_VAR];
     try {
       const { fetchImpl } = rpcFetchStub();
-      await withServer({ fetchImpl,
+      await withServer({ fetchImpl, expectedAccountId: accountId,
         adapterRunner: (serialized) => runPythonAdapter(serialized, undefined, policyPath),
         policyAdapterRunner: (serialized) => runPythonPolicyAdapter(serialized, undefined, policyPath),
       }, async (base) => {
-        const auth = await authenticate(base, makeProofSigner(accountId));
+        const auth = await authenticate(base, makeProofFixture(accountId));
         const body = { network: "testnet", accountId, recipient: accountId,
           amountYocto: "1000000000000000000000", context: {} };
         const post = (value, cookie = auth.cookie) => fetch(`${base}/api/self-transfer/preflight`, {
@@ -662,7 +696,7 @@ test("authenticated dynamic and legacy Testnet accounts bind policy, canonical i
         }
         await assert.rejects(assertSelfTransferSigningBoundary({ connector: { network: "testnet" },
           wallet: { getAccounts: async () => [{ accountId }],
-            getVerifiedIdentity: async () => ({ ...auth.identity, publicKey: `ed25519:${"1".repeat(32)}` }),
+            getVerifiedIdentity: async () => ({ ...auth.identity, publicKey: `ed25519:${"1".repeat(31)}2` }),
             signAndSendTransaction() { throw new Error("must not sign"); } },
           selectedAccountId: accountId, review }), /identity changed/);
       });
@@ -676,12 +710,12 @@ test("authenticated dynamic and legacy Testnet accounts bind policy, canonical i
 
 test("dynamic authenticated identity does not bypass the existing recipient policy", async () => {
   const { fetchImpl } = rpcFetchStub();
-  await withServer({ fetchImpl,
+  await withServer({ fetchImpl, expectedAccountId: "not-allowed.testnet",
     adapterRunner: (serialized) => runPythonAdapter(serialized, undefined, testPolicyPath),
     policyAdapterRunner: (serialized) => runPythonPolicyAdapter(serialized, undefined, testPolicyPath),
   }, async (base) => {
     const accountId = "not-allowed.testnet";
-    const auth = await authenticate(base, makeProofSigner(accountId));
+    const auth = await authenticate(base, makeProofFixture(accountId));
     const response = await fetch(`${base}/api/self-transfer/preflight`, {
       method: "POST", headers: { "content-type": "application/json", origin: base, cookie: auth.cookie },
       body: JSON.stringify({ network: "testnet", accountId, recipient: accountId,
@@ -709,11 +743,11 @@ test("inactive Stage A proposal is exact-recipient policy data and the route rej
   assert.equal(policyOnly(STAGE_A_ACCOUNT, "1000000000000000000001").allowed, false);
 
   const { fetchImpl } = rpcFetchStub();
-  await withServer({ fetchImpl,
+  await withServer({ fetchImpl, expectedAccountId: STAGE_A_ACCOUNT,
     adapterRunner: (serialized) => runPythonAdapter(serialized, undefined, STAGE_A_POLICY_PATH),
     policyAdapterRunner: (serialized) => runPythonPolicyAdapter(serialized, undefined, STAGE_A_POLICY_PATH),
   }, async (base) => {
-    const auth = await authenticate(base, makeProofSigner(STAGE_A_ACCOUNT));
+    const auth = await authenticate(base, makeProofFixture(STAGE_A_ACCOUNT));
     const validBody = { network: "testnet", accountId: STAGE_A_ACCOUNT, recipient: STAGE_A_ACCOUNT,
       amountYocto: "1000000000000000000000", context: {} };
     const send = (body) => fetch(`${base}/api/self-transfer/preflight`, {

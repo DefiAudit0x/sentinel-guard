@@ -2,15 +2,19 @@
 
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { createWalletIdentityService } = require("../app/wallet_identity.js");
-const { makeProofSigner } = require("./wallet_identity_fixture.js");
+const { createWalletIdentityService: createWalletIdentityServiceImpl } = require("../app/wallet_identity.js");
+const { makeProofFixture, verifySyntheticWitness } = require("./wallet_identity_fixture.js");
+
+function createWalletIdentityService(options = {}) {
+  return createWalletIdentityServiceImpl({ ...options, verifySignature: verifySyntheticWitness });
+}
 
 async function fixture() {
   let now = 1000;
   let chain = "testnet";
   let permission = "FullAccess";
   const calls = [];
-  const service = createWalletIdentityService({ clock: () => now, fetchImpl: async (url, options) => {
+  const service = createWalletIdentityService({ expectedAccountId: "another-verified.testnet", clock: () => now, fetchImpl: async (url, options) => {
     assert.equal(url, "https://rpc.testnet.near.org");
     const request = JSON.parse(options.body); calls.push(request);
     const result = request.method === "status" ? { chain_id: chain } : { permission, nonce: 0 };
@@ -19,12 +23,12 @@ async function fixture() {
   const request = { headers: { host: "127.0.0.1:4173", origin: "http://127.0.0.1:4173" } };
   const challenge = await service.challenge(request, "another-verified.testnet");
   request.headers.cookie = challenge.cookie.split(";")[0];
-  const signer = makeProofSigner("another-verified.testnet");
+  const signer = makeProofFixture("another-verified.testnet");
   return { service, request, challenge: challenge.body, signer, calls,
     setTime(value) { now = value; }, setChain(value) { chain = value; }, setPermission(value) { permission = value; } };
 }
 
-test("NEP-413 proof verifies against a current Testnet full-access key and creates an HttpOnly session", async () => {
+test("offline fixture proof binds the expected Testnet account to a current FullAccess record", async () => {
   const f = await fixture();
   const auth = await f.service.authenticate(f.request, f.signer.proof(f.challenge));
   assert.deepEqual(auth.body, f.signer.identity);
@@ -40,12 +44,24 @@ test("NEP-413 proof verifies against a current Testnet full-access key and creat
   await assert.rejects(f.service.identity(request), /full-access/);
 });
 
+test("challenge issuance requires the trusted expected account and exposes it only through configuration", async () => {
+  const f = await fixture();
+  assert.deepEqual(await f.service.configuration(f.request), { expectedAccountId: "another-verified.testnet" });
+  await assert.rejects(f.service.challenge(f.request, "wrong-account.testnet"), /trusted expected account/);
+  const missing = createWalletIdentityService({ fetchImpl: async () => ({
+    ok: true, json: async () => ({ jsonrpc: "2.0", id: "x", result: { chain_id: "testnet" } }),
+  }) });
+  await assert.rejects(missing.challenge(f.request, "another-verified.testnet"), /trusted expected Testnet account/);
+  const malformed = createWalletIdentityService({ expectedAccountId: "Bad.TESTNET" });
+  await assert.rejects(malformed.challenge(f.request, "another-verified.testnet"), /trusted expected Testnet account/);
+});
+
 for (const change of ["signature", "malformedSignature", "publicKey", "missing", "extraField", "cookie", "host", "expired", "mainnet", "limitedKey", "missingKey"]) {
   test(`wallet authentication fails closed for ${change}`, async () => {
     const f = await fixture(); const proof = f.signer.proof(f.challenge);
     if (change === "signature") proof.signature = Buffer.alloc(64).toString("base64");
     if (change === "malformedSignature") proof.signature = "%%%not-base64%%%";
-    if (change === "publicKey") proof.publicKey = makeProofSigner().identity.publicKey;
+    if (change === "publicKey") proof.publicKey = `ed25519:${"1".repeat(31)}2`;
     if (change === "missing") delete proof.accountId;
     if (change === "extraField") proof.untrustedAudience = "https://attacker.invalid";
     if (change === "cookie") delete f.request.headers.cookie;
@@ -98,11 +114,11 @@ test("one challenge cannot be accepted twice when authentication requests race",
     const result = request.method === "status" ? { chain_id: "testnet" } : { permission: "FullAccess", nonce: 0 };
     return { ok: true, json: async () => ({ jsonrpc: "2.0", id: request.id, result }) };
   };
-  const service = createWalletIdentityService({ fetchImpl });
+  const service = createWalletIdentityService({ expectedAccountId: "another-verified.testnet", fetchImpl });
   const request = { headers: { host: "127.0.0.1:4173", origin: "http://127.0.0.1:4173" } };
   const issued = await service.challenge(request, "another-verified.testnet");
   request.headers.cookie = issued.cookie.split(";")[0];
-  const signer = makeProofSigner("another-verified.testnet");
+  const signer = makeProofFixture("another-verified.testnet");
   const proof = signer.proof(issued.body);
   const first = service.authenticate(request, proof);
   await rpcStarted;
@@ -120,11 +136,7 @@ test("proof account is bound even if one public key appears on multiple accounts
     { ...proof, accountId: "other-account.testnet" }), /differs from the server-issued challenge/);
 
   const secondRequest = { headers: { ...f.request.headers } };
-  const secondIssued = await f.service.challenge(secondRequest, "other-account.testnet");
-  secondRequest.headers.cookie = secondIssued.cookie.split(";")[0];
-  const signatureForFirstAccount = f.signer.proof(f.challenge, "other-account.testnet");
-  signatureForFirstAccount.challengeId = secondIssued.body.id;
-  await assert.rejects(f.service.authenticate(secondRequest, signatureForFirstAccount), /did not verify/);
+  await assert.rejects(f.service.challenge(secondRequest, "other-account.testnet"), /trusted expected account/);
 });
 
 test("NEP-413 server message includes the canonical recipient and application audience", async () => {
@@ -155,7 +167,7 @@ function tamperedMessage(challenge) {
 }
 
 for (const field of ["audience", "recipient", "purpose", "accountId", "network", "chainId", "nonce", "challengeId", "expiresAt"]) {
-  test(`signed context alteration of ${field} cannot authenticate`, async () => {
+  test(`fixture-proof context alteration of ${field} cannot authenticate`, async () => {
     const f = await fixture();
     const altered = { ...f.challenge };
     if (field === "expiresAt") altered[field] += 1;
@@ -171,7 +183,7 @@ test("RPC errors, missing keys, and malformed RPC responses fail closed during a
   for (const mode of ["throw", "http-error", "rpc-error", "missing-result", "wrong-envelope", "limited-key"]) {
     const request = { headers: { host: "127.0.0.1:4173", origin: "http://127.0.0.1:4173" } };
     let count = 0;
-    const service = createWalletIdentityService({ fetchImpl: async (_url, options) => {
+    const service = createWalletIdentityService({ expectedAccountId: "another-verified.testnet", fetchImpl: async (_url, options) => {
       const call = JSON.parse(options.body); count += 1;
       if (mode === "throw" && count === 1) throw new Error("unavailable");
       if (mode === "http-error" && count === 1) return { ok: false, status: 503 };
@@ -182,7 +194,7 @@ test("RPC errors, missing keys, and malformed RPC responses fail closed during a
       const permission = mode === "limited-key" ? { FunctionCall: {} } : "FullAccess";
       return { ok: true, json: async () => ({ jsonrpc: "2.0", id: call.id, result: { permission } }) };
     } });
-    const signer = makeProofSigner("another-verified.testnet");
+    const signer = makeProofFixture("another-verified.testnet");
     const issued = await service.challenge(request, signer.identity.accountId);
     request.headers.cookie = issued.cookie.split(";")[0];
     await assert.rejects(service.authenticate(request, signer.proof(issued.body)));

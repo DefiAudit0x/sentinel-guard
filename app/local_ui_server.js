@@ -26,6 +26,7 @@ const CONTEXT_FIELDS = new Set(["previous_interactions", "account_age_days"]);
 const PROJECT_ROOT = path.resolve(__dirname, "..");
 const DEFAULT_STATIC_ROOT = path.join(PROJECT_ROOT, "dist");
 const POLICY_ENV_VAR = "SENTINEL_GUARD_POLICY_FILE";
+const EXPECTED_ACCOUNT_ENV_VAR = "SENTINEL_GUARD_EXPECTED_ACCOUNT_ID";
 const CSP_CONNECT_ORIGINS = [new URL(TESTNET_RPC_URL).origin, "https://test.rpc.fastnear.com"];
 const CSP_IMAGE_SOURCES = ["'self'", "data:"];
 
@@ -167,16 +168,22 @@ function createLocalUiServer({
   fetchImpl = globalThis.fetch,
   staticRoot = DEFAULT_STATIC_ROOT,
   policyPath,
+  expectedAccountId = process.env[EXPECTED_ACCOUNT_ENV_VAR],
+  verifySignature,
   clock,
 } = {}) {
   const root = path.resolve(staticRoot);
-  const walletIdentityService = createWalletIdentityService({ fetchImpl, clock });
+  const walletIdentityService = createWalletIdentityService({ fetchImpl, clock, expectedAccountId, verifySignature });
   if (policyPath !== undefined) assertPrivatePolicyPath(policyPath, root);
   return http.createServer(async (request, response) => {
     try {
       assertLoopbackRequest(request);
       const host = request.headers.host;
       const requestUrl = new URL(request.url || "/", `http://${host}`);
+      if (request.method === "GET" && requestUrl.pathname === "/api/wallet/config") {
+        try { return sendJson(response, 200, await walletIdentityService.configuration(request)); }
+        catch { throw new HttpError(503, "A trusted expected Testnet account is not configured."); }
+      }
       if (request.method === "POST" && requestUrl.pathname === "/api/wallet/challenge") {
         const body = await readJsonBody(request);
         if (!body || Object.getPrototypeOf(body) !== Object.prototype || Object.keys(body).length !== 1
@@ -362,6 +369,7 @@ module.exports = {
   assertPrivatePolicyPath,
   configuredPort,
   createLocalUiServer,
+  EXPECTED_ACCOUNT_ENV_VAR,
   readJsonBody,
   resolveStaticFile,
   validateLocalRequest,

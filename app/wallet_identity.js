@@ -85,9 +85,22 @@ function cookieHeader(name, value, seconds, secure = false) {
   return `${name}=${value}; HttpOnly; SameSite=Strict; Path=/api/; Max-Age=${seconds}${secure ? "; Secure" : ""}`;
 }
 
-function createWalletIdentityService({ fetchImpl = globalThis.fetch, clock = () => Date.now() } = {}) {
+function validateExpectedAccountId(value) {
+  if (typeof value !== "string" || value.length < 2 || value.length > 64 || !ACCOUNT_ID.test(value)) {
+    throw new Error("A valid trusted expected Testnet account must be configured.");
+  }
+  return value;
+}
+
+function createWalletIdentityService({
+  fetchImpl = globalThis.fetch,
+  clock = () => Date.now(),
+  expectedAccountId = process.env.SENTINEL_GUARD_EXPECTED_ACCOUNT_ID,
+  verifySignature = (digest, key, signatureBytes) => verify(null, digest, key, signatureBytes),
+} = {}) {
   const challenges = new Map();
   const sessions = new Map();
+  const configuredExpectedAccountId = () => validateExpectedAccountId(expectedAccountId);
   const prune = () => {
     for (const map of [challenges, sessions]) {
       for (const [key, value] of map) if (clock() >= value.expiresAt) map.delete(key);
@@ -103,16 +116,27 @@ function createWalletIdentityService({ fetchImpl = globalThis.fetch, clock = () 
     if (key?.permission !== "FullAccess") throw new Error("A current Testnet full-access wallet key is required.");
   };
   return {
+    async configuration(request) {
+      // The account is public configuration, but the application origin is still
+      // authenticated so another origin cannot use this as a cross-origin oracle.
+      applicationOrigin(request);
+      return { expectedAccountId: configuredExpectedAccountId() };
+    },
     async challenge(request, accountId) {
       prune();
       if (challenges.size >= 1000) throw new Error("Too many pending wallet challenges.");
       if (typeof accountId !== "string" || accountId.length < 2 || accountId.length > 64
         || !ACCOUNT_ID.test(accountId)) throw new Error("A valid Testnet wallet account is required.");
+      const trustedExpectedAccountId = configuredExpectedAccountId();
+      if (accountId !== trustedExpectedAccountId) {
+        throw new Error("The connected wallet account does not match the trusted expected account.");
+      }
       const audience = applicationOrigin(request);
       const id = randomBytes(32).toString("hex");
       const challengeData = {
         id,
         accountId,
+        expectedAccountId: trustedExpectedAccountId,
         recipient: new URL(audience).host,
         audience,
         network: NETWORK,
@@ -125,7 +149,7 @@ function createWalletIdentityService({ fetchImpl = globalThis.fetch, clock = () 
       const challenge = Object.freeze({ ...challengeData, host: request.headers.host,
         message: walletOwnershipMessage(challengeData) });
       challenges.set(id, challenge);
-      const { host: _host, ...body } = challenge;
+      const { host: _host, expectedAccountId: _expectedAccountId, ...body } = challenge;
       return { body, cookie: cookieHeader("sg_wallet_challenge", id, CHALLENGE_TTL / 1000,
         new URL(audience).protocol === "https:") };
     },
@@ -143,7 +167,9 @@ function createWalletIdentityService({ fetchImpl = globalThis.fetch, clock = () 
       if (!challenge || challenge.id !== proof.challengeId || challenge.host !== request.headers.host
         || challenge.audience !== audience || challenge.recipient !== new URL(audience).host
         || challenge.network !== NETWORK || challenge.chainId !== CHAIN_ID
-        || challenge.purpose !== PURPOSE || challenge.message !== walletOwnershipMessage(challenge)
+        || challenge.purpose !== PURPOSE || challenge.expectedAccountId !== configuredExpectedAccountId()
+        || challenge.accountId !== challenge.expectedAccountId
+        || challenge.message !== walletOwnershipMessage(challenge)
         || clock() >= challenge.expiresAt) throw new Error("Wallet challenge is missing, changed, expired, or consumed.");
       if (typeof proof.accountId !== "string" || proof.accountId.length < 2 || proof.accountId.length > 64
         || !ACCOUNT_ID.test(proof.accountId) || proof.accountId !== challenge.accountId) {
@@ -157,7 +183,7 @@ function createWalletIdentityService({ fetchImpl = globalThis.fetch, clock = () 
         key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), publicBytes]) });
       const signatureBytes = Buffer.from(proof.signature, "base64");
       if (signatureBytes.length !== 64 || signatureBytes.toString("base64") !== proof.signature
-        || !verify(null, challengeDigest(challenge.message, challenge.nonce, challenge.recipient), key, signatureBytes)) {
+        || !verifySignature(challengeDigest(challenge.message, challenge.nonce, challenge.recipient), key, signatureBytes)) {
         throw new Error("Wallet ownership signature did not verify.");
       }
       const identity = Object.freeze({ network: NETWORK, accountId: challenge.accountId, publicKey: proof.publicKey });

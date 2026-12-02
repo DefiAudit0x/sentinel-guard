@@ -1,5 +1,6 @@
 import { actionCreators } from "@near-js/transactions";
 import { mountUI } from "./controller.mjs";
+import { normalizeMeteorMessageResult } from "./wallet_proof.mjs";
 import {
   assertVerifiedIdentity,
   walletOwnershipMessage,
@@ -9,6 +10,7 @@ import {
 
 export const METEOR_TESTNET_TARGET = Object.freeze({ blockchain: "near", network: "testnet" });
 const AUTHENTICATED_PROXY_ORIGIN = "https://defiaudit.loc.cc";
+const VALID_NEAR_ACCOUNT_ID = /^(?=.{2,64}(?![\s\S]))[a-z0-9]+(?:[._-][a-z0-9]+)*(?![\s\S])/;
 
 function isLocalDevelopmentOrigin(origin) {
   try {
@@ -121,6 +123,25 @@ export function createMeteorConnectAdapter({
     return isAccountForTarget(account, signedInIdentifier.accountId) ? account : null;
   };
 
+  const getTrustedExpectedAccountId = async () => {
+    const config = await requestIdentity("/api/wallet/config");
+    if (!exactKeys(config, ["expectedAccountId"])
+      || typeof config.expectedAccountId !== "string"
+      || !VALID_NEAR_ACCOUNT_ID.test(config.expectedAccountId)) {
+      throw new Error("Sentinel Guard did not provide a valid trusted expected Testnet account.");
+    }
+    return config.expectedAccountId;
+  };
+
+  const readExpectedConnectedAccount = async (expectedAccountId, challengeAccountId = expectedAccountId) => {
+    const account = await getStoredSignedInAccount();
+    if (!account || account.identifier.accountId !== expectedAccountId
+      || account.identifier.accountId !== challengeAccountId) {
+      throw new Error("The connected wallet account does not match the trusted expected account.");
+    }
+    return account;
+  };
+
   const wallClockHighWaterByDeadline = new WeakMap();
   const assertReviewDeadline = (deadline = {}) => {
     if (!deadline || typeof deadline !== "object") {
@@ -150,12 +171,12 @@ export function createMeteorConnectAdapter({
   const wallet = {
     async authenticate() {
       verifiedIdentity = null;
-      const account = await getStoredSignedInAccount();
-      if (!account) throw new Error("A signed-in Testnet account is required.");
-      const challenge = await requestIdentity("/api/wallet/challenge", { accountId: signedInIdentifier.accountId });
+      const expectedAccountId = await getTrustedExpectedAccountId();
+      const account = await readExpectedConnectedAccount(expectedAccountId);
+      const challenge = await requestIdentity("/api/wallet/challenge", { accountId: account.identifier.accountId });
       if (!exactKeys(challenge, ["id", "accountId", "recipient", "audience", "network", "chainId",
         "purpose", "nonce", "expiresAt", "message"])
-        || challenge.accountId !== signedInIdentifier.accountId || challenge.network !== "testnet"
+        || challenge.accountId !== expectedAccountId || challenge.network !== "testnet"
         || challenge.chainId !== "testnet" || challenge.purpose !== "wallet-ownership-verification"
         || challenge.audience !== originUrl || challenge.recipient !== new URL(originUrl).host
         || typeof challenge.nonce !== "string" || !/^[A-Za-z0-9+/]{43}=$/.test(challenge.nonce)
@@ -164,19 +185,22 @@ export function createMeteorConnectAdapter({
         || !Number.isSafeInteger(challenge.expiresAt) || clock() >= challenge.expiresAt) {
         throw new Error("Invalid Testnet wallet ownership challenge.");
       }
+      await readExpectedConnectedAccount(expectedAccountId, challenge.accountId);
       const action = await meteorConnect.createAction({
         id: "near::sign_message",
-        input: { target: signedInIdentifier, messageParams: {
+        input: { target: account.identifier, messageParams: {
           message: challenge.message, recipient: challenge.recipient,
           nonce: Uint8Array.from(atob(challenge.nonce), (character) => character.charCodeAt(0)),
         } },
       });
+      await readExpectedConnectedAccount(expectedAccountId, challenge.accountId);
       const proof = await action.promptForExecution();
-      if (proof?.accountId !== signedInIdentifier.accountId || !await getStoredSignedInAccount()) {
+      if (proof?.accountId !== expectedAccountId || !await getStoredSignedInAccount()) {
         throw new Error("Wallet account changed during ownership verification.");
       }
+      const { publicKey, signature } = normalizeMeteorMessageResult(proof);
       const identity = await requestIdentity("/api/wallet/verify", {
-        challengeId: challenge.id, accountId: proof.accountId, publicKey: proof.publicKey, signature: proof.signature,
+        challengeId: challenge.id, accountId: proof.accountId, publicKey, signature,
       });
       assertVerifiedIdentity(identity, signedInIdentifier.accountId);
       verifiedIdentity = Object.freeze({ ...identity });

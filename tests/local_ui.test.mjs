@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { runInNewContext } from "node:vm";
 import test from "node:test";
+import { MeteorConnect as ActualMeteorConnect, serializeMessageNep413 } from "@meteorwallet/sdk";
 import { amountToYocto, mountUI, TESTNET_RECIPIENT } from "../ui/controller.mjs";
 import {
   createMeteorConnectAdapter,
   mountLocalUI,
 } from "../ui/main.mjs";
+import { normalizeMeteorMessageResult } from "../ui/wallet_proof.mjs";
 import {
   summarizeRiskContext,
   TESTNET_SELF_TRANSFER_ACCOUNT,
@@ -16,13 +20,14 @@ import {
 
 const require = createRequire(import.meta.url);
 const { createLocalUiServer } = require("../app/local_ui_server.js");
-const { makeProofSigner } = require("./wallet_identity_fixture.js");
+const { makeProofFixture, verifySyntheticWitness } = require("./wallet_identity_fixture.js");
 
 let guardRequestCounter = 1;
 const fixtureIdentity = (accountId = TESTNET_SELF_TRANSFER_ACCOUNT) => ({
   network: "testnet", accountId, publicKey: `ed25519:${"1".repeat(32)}`,
 });
-const sessionIdentityFetch = async () => ({ ok: true, json: async () => fixtureIdentity() });
+const sessionIdentityFetch = async (url) => ({ ok: true, json: async () =>
+  url.endsWith("/config") ? { expectedAccountId: TESTNET_SELF_TRANSFER_ACCOUNT } : fixtureIdentity() });
 
 function deferred() {
   let resolve;
@@ -747,13 +752,15 @@ test("Meteor ownership authentication is a separate explicit NEP-413 action and 
     async createAction(request) {
       actions.push(request);
       return { promptForExecution: async () => request.id === "near::sign_in" ? account
-        : { accountId: identity.accountId, publicKey: identity.publicKey, signature: "mock-proof-only" } };
+        : { accountId: identity.accountId, publicKey: identity.publicKey,
+          signature: Buffer.alloc(64, 7).toString("base64") } };
     }
   }
   const adapter = createMeteorConnectAdapter({ MeteorConnect: MeteorStub, webpage_local_storage: {},
     windowObject: new FakeWindow(), fetchImpl: async (url, options) => {
       requests.push({ url, options });
-      return { ok: true, json: async () => url.endsWith("challenge") ? challenge : identity };
+      return { ok: true, json: async () => url.endsWith("config")
+        ? { expectedAccountId: identity.accountId } : url.endsWith("challenge") ? challenge : identity };
     } });
   const wallet = await adapter.connect();
   assert.deepEqual(actions.map((action) => action.id), ["near::sign_in"]);
@@ -764,10 +771,10 @@ test("Meteor ownership authentication is a separate explicit NEP-413 action and 
   assert.equal(actions[1].input.messageParams.nonce.length, 32);
   assert.equal(actions[1].input.messageParams.recipient, challenge.recipient);
   assert.equal(actions[1].input.messageParams.message, challenge.message);
-  const proof = JSON.parse(requests[1].options.body);
+  const proof = JSON.parse(requests[2].options.body);
   assert.equal(proof.accountId, identity.accountId);
   assert.equal(proof.challengeId, challenge.id);
-  const challengeRequest = JSON.parse(requests[0].options.body);
+  const challengeRequest = JSON.parse(requests[1].options.body);
   assert.deepEqual(challengeRequest, { accountId: identity.accountId });
   assert.deepEqual(await wallet.getVerifiedIdentity(), identity);
   const deadline = { createdAt: Date.now(), expiresAt: Date.now() + 120_000,
@@ -784,15 +791,269 @@ test("Meteor ownership authentication is a separate explicit NEP-413 action and 
   assert.equal(actions.some((action) => action.id === "near::sign_transactions"), false);
 });
 
-test("Meteor receives and signs the exact server-issued NEP-413 message and recipient", async (t) => {
+function makePinnedAuthenticationAdapter({
+  expectedAccountId,
+  accountReads,
+  challengeAccountId = expectedAccountId,
+  configResponse = { expectedAccountId },
+  challengeExpiresAt = Date.now() + 120_000,
+}) {
+  const actions = [];
+  const prompts = [];
+  const requests = [];
+  const challenge = { id: "d".repeat(64), accountId: challengeAccountId,
+    audience: "http://127.0.0.1:4173", recipient: "127.0.0.1:4173", network: "testnet", chainId: "testnet",
+    purpose: "wallet-ownership-verification", nonce: btoa("y".repeat(32)), expiresAt: challengeExpiresAt };
+  challenge.message = walletOwnershipMessage(challenge);
+  const expected = { identifier: { blockchain: "near", network: "testnet", accountId: expectedAccountId } };
+  const reads = [...accountReads];
+  let storedAccount = expected;
+  class MeteorStub {
+    async initialize() {}
+    async getAccount() {
+      storedAccount = reads.length > 0 ? reads.shift() : storedAccount;
+      return storedAccount;
+    }
+    async createAction(action) {
+      actions.push(action);
+      return { promptForExecution: async () => {
+        prompts.push(action.id);
+        if (action.id === "near::sign_in") return expected;
+        return { accountId: expectedAccountId, publicKey: expectedAccountId, signature: "A".repeat(88) };
+      } };
+    }
+  }
+  const adapter = createMeteorConnectAdapter({ MeteorConnect: MeteorStub, webpage_local_storage: {},
+    windowObject: new FakeWindow(challenge.audience), fetchImpl: async (url, options) => {
+      requests.push({ url, options });
+      return { ok: true, json: async () => url.endsWith("/config")
+        ? configResponse : url.endsWith("/challenge") ? challenge : fixtureIdentity(expectedAccountId) };
+    } });
+  return { adapter, actions, prompts, requests };
+}
+
+test("expected-account pinning rejects the wrong connected account before challenge issuance", async () => {
+  const expected = "owner-pinned.testnet";
+  const right = { identifier: { blockchain: "near", network: "testnet", accountId: expected } };
+  const wrong = { identifier: { blockchain: "near", network: "testnet", accountId: "wrong.testnet" } };
+  const f = makePinnedAuthenticationAdapter({ expectedAccountId: expected, accountReads: [right, wrong] });
+  const wallet = await f.adapter.connect();
+  await assert.rejects(wallet.authenticate(), /trusted expected account/);
+  assert.deepEqual(f.requests.map(({ url }) => url), ["/api/wallet/config"]);
+  assert.deepEqual(f.prompts, ["near::sign_in"]);
+  assert.equal(f.prompts.filter((id) => id === "near::sign_message").length, 0);
+});
+
+test("missing, malformed, or invalid trusted expected-account configuration stops before challenge or NEP-413 action", async () => {
+  const accountId = "owner-pinned.testnet";
+  const connected = { identifier: { blockchain: "near", network: "testnet", accountId } };
+  for (const configResponse of [null, {}, { expectedAccountId: "Bad.TESTNET" },
+    { expectedAccountId: "x" }, { expectedAccountId: `${accountId}\n` },
+    { expectedAccountId: accountId, extra: true }]) {
+    const f = makePinnedAuthenticationAdapter({ expectedAccountId: accountId,
+      accountReads: [connected, connected], configResponse });
+    const wallet = await f.adapter.connect();
+    await assert.rejects(wallet.authenticate(), /trusted expected Testnet account/);
+    assert.deepEqual(f.requests.map(({ url }) => url), ["/api/wallet/config"]);
+    assert.deepEqual(f.prompts, ["near::sign_in"]);
+    assert.equal(f.actions.some(({ id }) => id === "near::sign_message"), false);
+  }
+});
+
+test("expected-account pinning rejects an account change after challenge issuance with zero signing calls", async () => {
+  const expected = "owner-pinned.testnet";
+  const right = { identifier: { blockchain: "near", network: "testnet", accountId: expected } };
+  const wrong = { identifier: { blockchain: "near", network: "testnet", accountId: "changed.testnet" } };
+  const f = makePinnedAuthenticationAdapter({ expectedAccountId: expected, accountReads: [right, right, wrong] });
+  const wallet = await f.adapter.connect();
+  await assert.rejects(wallet.authenticate(), /trusted expected account/);
+  assert.deepEqual(f.requests.map(({ url }) => url), ["/api/wallet/config", "/api/wallet/challenge"]);
+  assert.deepEqual(f.prompts, ["near::sign_in"]);
+  assert.equal(f.actions.some(({ id }) => id === "near::sign_message"), false);
+});
+
+test("expected-account pinning re-reads immediately before NEP-413 signing and makes no signing call after a last-second change", async () => {
+  const expected = "owner-pinned.testnet";
+  const right = { identifier: { blockchain: "near", network: "testnet", accountId: expected } };
+  const wrong = { identifier: { blockchain: "near", network: "testnet", accountId: "changed.testnet" } };
+  const f = makePinnedAuthenticationAdapter({ expectedAccountId: expected, accountReads: [right, right, right, wrong] });
+  const wallet = await f.adapter.connect();
+  await assert.rejects(wallet.authenticate(), /trusted expected account/);
+  assert.deepEqual(f.requests.map(({ url }) => url), ["/api/wallet/config", "/api/wallet/challenge"]);
+  assert.deepEqual(f.actions.map(({ id }) => id), ["near::sign_in", "near::sign_message"]);
+  assert.deepEqual(f.prompts, ["near::sign_in"]);
+  assert.equal(f.prompts.includes("near::sign_message"), false);
+});
+
+test("stale and account-mismatched challenges are rejected before NEP-413 action creation", async () => {
+  const expected = "owner-pinned.testnet";
+  const right = { identifier: { blockchain: "near", network: "testnet", accountId: expected } };
+  for (const options of [
+    { challengeExpiresAt: 1 },
+    { challengeAccountId: "different.testnet" },
+  ]) {
+    const f = makePinnedAuthenticationAdapter({ expectedAccountId: expected,
+      accountReads: [right, right, right], ...options });
+    const wallet = await f.adapter.connect();
+    await assert.rejects(wallet.authenticate(), /Invalid Testnet wallet ownership challenge/);
+    assert.deepEqual(f.requests.map(({ url }) => url), ["/api/wallet/config", "/api/wallet/challenge"]);
+    assert.deepEqual(f.prompts, ["near::sign_in"]);
+    assert.equal(f.actions.some(({ id }) => id === "near::sign_message"), false);
+  }
+});
+
+async function sdkMessageResult() {
+  const identity = fixtureIdentity("sdk-shape.testnet");
+  const signature = Buffer.from(Array.from({ length: 64 }, (_, index) => index + 128));
+  const actualSdk = new ActualMeteorConnect();
+  // Exercise the installed SDK's real result conversion with an offline transport.
+  // These literal bytes are not a signature; no key, wallet, or signing is involved.
+  actualSdk.clients.v1.getSdkForNetworkAndTarget = () => ({ wallet: {
+    async signMessage() {
+      return { success: true, payload: { accountId: identity.accountId,
+        publicKey: identity.publicKey, signature: signature.toString("base64") } };
+    },
+  } });
+  const result = await actualSdk.clients.v1.makeRequest({ id: "near::sign_message",
+    expandedInput: { account: { identifier: { blockchain: "near", network: "testnet",
+      accountId: identity.accountId } }, messageParams: {} },
+  }, { executionTarget: "v1_web" });
+  return { identity, signature, result };
+}
+
+async function offlineMessageAdapter(result) {
+  const identity = fixtureIdentity("sdk-shape.testnet");
+  const account = { identifier: { blockchain: "near", network: "testnet", accountId: identity.accountId } };
+  const requests = [];
+  const actions = [];
+  const challenge = { id: "b".repeat(64), accountId: identity.accountId,
+    audience: "https://defiaudit.loc.cc", recipient: "defiaudit.loc.cc", network: "testnet", chainId: "testnet",
+    purpose: "wallet-ownership-verification", nonce: Buffer.alloc(32, 11).toString("base64"),
+    expiresAt: Date.now() + 120_000 };
+  challenge.message = walletOwnershipMessage(challenge);
+  class OfflineMeteor {
+    async initialize() {}
+    async getAccount() { return account; }
+    async createAction(request) {
+      actions.push(request);
+      return { promptForExecution: async () => request.id === "near::sign_in" ? account : result };
+    }
+  }
+  const adapter = createMeteorConnectAdapter({ MeteorConnect: OfflineMeteor,
+    webpage_local_storage: {}, windowObject: new FakeWindow(challenge.audience),
+    fetchImpl: async (url, options) => {
+      requests.push({ url, options });
+       return { ok: true, json: async () => url.endsWith("/config")
+         ? { expectedAccountId: identity.accountId } : url.endsWith("/challenge") ? challenge : identity };
+    } });
+  return { wallet: await adapter.connect(), identity, requests, actions, challenge };
+}
+
+test("normalizes actual Meteor PublicKey and Buffer output into the exact backend JSON request", async () => {
+  const { identity, signature, result } = await sdkMessageResult();
+  assert.equal(typeof result.publicKey, "object");
+  assert.equal(result.publicKey.toString(), identity.publicKey);
+  assert.ok(Buffer.isBuffer(result.signature));
+  const f = await offlineMessageAdapter(result);
+  assert.deepEqual(await f.wallet.authenticate(), identity);
+  assert.deepEqual(f.requests.map(({ url }) => url), ["/api/wallet/config", "/api/wallet/challenge", "/api/wallet/verify"]);
+  assert.equal(f.requests[2].options.body, JSON.stringify({ challengeId: f.challenge.id,
+    accountId: identity.accountId, publicKey: identity.publicKey, signature: signature.toString("base64") }));
+  const json = JSON.parse(f.requests[2].options.body);
+  for (const value of Object.values(json)) assert.equal(typeof value, "string");
+  assert.match(json.publicKey, /^ed25519:/);
+  assert.equal(Buffer.from(json.signature, "base64").length, 64);
+  assert.deepEqual(f.actions.map(({ id }) => id), ["near::sign_in", "near::sign_message"]);
+  const params = f.actions[1].input.messageParams;
+  assert.equal(params.message, f.challenge.message);
+  assert.equal(params.recipient, f.challenge.recipient);
+  assert.deepEqual(params.nonce, new Uint8Array(Buffer.from(f.challenge.nonce, "base64")));
+  assert.equal(f.requests[2].options.credentials, "same-origin");
+});
+
+test("normalizes Uint8Array and Buffer subviews without changing bytes or reading outside the view", async () => {
+  const { result, signature } = await sdkMessageResult();
+  const backing = Buffer.alloc(80, 255);
+  signature.copy(backing, 8);
+  for (const bytes of [backing.subarray(8, 72), new Uint8Array(backing.buffer, backing.byteOffset + 8, 64)]) {
+    const before = Uint8Array.from(bytes);
+    const normalized = normalizeMeteorMessageResult({ ...result, signature: bytes });
+    assert.equal(normalized.signature, signature.toString("base64"));
+    assert.deepEqual(Uint8Array.from(bytes), before);
+  }
+  assert.deepEqual(normalizeMeteorMessageResult({ publicKey: result.publicKey.toString(),
+    signature: signature.toString("base64") }), {
+    publicKey: result.publicKey.toString(), signature: signature.toString("base64"),
+  });
+});
+
+test("normalization runs with browser APIs and no Buffer or process global", () => {
+  const source = readFileSync(new URL("../ui/wallet_proof.mjs", import.meta.url), "utf8")
+    .replace("export function normalizeMeteorMessageResult", "function normalizeMeteorMessageResult");
+  const json = runInNewContext(`${source}\nJSON.stringify({
+    bufferType: typeof Buffer, processType: typeof process,
+    normalized: normalizeMeteorMessageResult({
+      publicKey: { toString: () => "ed25519:${"1".repeat(32)}" },
+      signature: Uint8Array.from({ length: 64 }, (_, index) => index + 128)
+    })
+  })`, { atob, btoa });
+  assert.deepEqual(JSON.parse(json), { bufferType: "undefined", processType: "undefined",
+    normalized: { publicKey: fixtureIdentity().publicKey,
+      signature: Buffer.from(Array.from({ length: 64 }, (_, index) => index + 128)).toString("base64") } });
+});
+
+test("malformed or unsupported Meteor results fail before a backend verification request", async () => {
+  const { result, signature } = await sdkMessageResult();
+  const invalidPublicKeys = [undefined, null, 123, false, {}, { toString: () => 123 },
+    { toString() { throw new Error("unsupported key"); } }, "[object Object]",
+    `secp256k1:${"1".repeat(32)}`, `ed25519:${"1".repeat(31)}`, `ed25519:${"1".repeat(33)}`,
+    `ed25519:${"z".repeat(44)}`, `ed25519:${"0".repeat(32)}`, `${result.publicKey}\n`];
+  const invalidSignatures = [undefined, null, {}, JSON.parse(JSON.stringify(signature)),
+    Array.from(signature), new Int8Array(64), new Uint8ClampedArray(64), new ArrayBuffer(64),
+    new DataView(new ArrayBuffer(64)), new Uint8Array(63), new Uint8Array(65),
+    "mock-proof-only", signature.toString("base64").replace(/=+$/, ""),
+    `${signature.toString("base64")}\n`, `${"A".repeat(85)}B==`];
+  for (const [field, values] of [["publicKey", invalidPublicKeys], ["signature", invalidSignatures]]) {
+    for (const value of values) {
+      const f = await offlineMessageAdapter({ ...result, [field]: value });
+      await assert.rejects(f.wallet.authenticate(), /Meteor returned an unsupported/);
+      assert.deepEqual(f.requests.map(({ url }) => url), ["/api/wallet/config", "/api/wallet/challenge"]);
+    }
+  }
+  for (const value of [null, undefined, "not-a-result", 42]) {
+    assert.throws(() => normalizeMeteorMessageResult(value), /unsupported message-signing result/);
+  }
+});
+
+test("SDK NEP-413 serialization remains compatible with the independent backend digest recipe", () => {
+  const challenge = { id: "c".repeat(64), accountId: "sdk-shape.testnet", audience: "https://defiaudit.loc.cc",
+    recipient: "defiaudit.loc.cc", network: "testnet", chainId: "testnet",
+    purpose: "wallet-ownership-verification", nonce: Buffer.alloc(32, 12).toString("base64"),
+    expiresAt: 1_800_000_120_000 };
+  const message = walletOwnershipMessage(challenge);
+  const nonce = new Uint8Array(Buffer.from(challenge.nonce, "base64"));
+  const text = (value) => {
+    const bytes = Buffer.from(value, "utf8");
+    const length = Buffer.alloc(4); length.writeUInt32LE(bytes.length);
+    return Buffer.concat([length, bytes]);
+  };
+  const tag = Buffer.alloc(4); tag.writeUInt32LE(2147484061);
+  const expected = createHash("sha256").update(Buffer.concat([
+    tag, text(message), Buffer.from(nonce), text(challenge.recipient), Buffer.from([0]),
+  ])).digest();
+  assert.deepEqual(Buffer.from(serializeMessageNep413({ message, nonce, recipient: challenge.recipient })), expected);
+});
+
+test("Meteor action receives the exact server-issued NEP-413 message and recipient via an offline proof fixture", async (t) => {
   const accountId = "browser-bound.testnet";
-  const signer = makeProofSigner(accountId);
+  const signer = makeProofFixture(accountId);
   const rpcFetch = async (_url, options) => {
     const request = JSON.parse(options.body);
     const result = request.method === "status" ? { chain_id: "testnet" } : { permission: "FullAccess", nonce: 0 };
     return { ok: true, json: async () => ({ jsonrpc: "2.0", id: request.id, result }) };
   };
-  const server = createLocalUiServer({ fetchImpl: rpcFetch });
+  const server = createLocalUiServer({ fetchImpl: rpcFetch, expectedAccountId: accountId,
+    verifySignature: verifySyntheticWitness });
   await new Promise((resolve, reject) => {
     server.once("error", reject);
     server.listen(0, "127.0.0.1", resolve);
