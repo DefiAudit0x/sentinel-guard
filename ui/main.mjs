@@ -123,21 +123,18 @@ export function createMeteorConnectAdapter({
     return isAccountForTarget(account, signedInIdentifier.accountId) ? account : null;
   };
 
-  const getTrustedExpectedAccountId = async () => {
+  const requireWalletConfiguration = async () => {
     const config = await requestIdentity("/api/wallet/config");
-    if (!exactKeys(config, ["expectedAccountId"])
-      || typeof config.expectedAccountId !== "string"
-      || !VALID_NEAR_ACCOUNT_ID.test(config.expectedAccountId)) {
-      throw new Error("Sentinel Guard did not provide a valid trusted expected Testnet account.");
+    if (!exactKeys(config, ["network"]) || config.network !== "testnet") {
+      throw new Error("Sentinel Guard wallet verification is not configured for Testnet.");
     }
-    return config.expectedAccountId;
   };
 
-  const readExpectedConnectedAccount = async (expectedAccountId, challengeAccountId = expectedAccountId) => {
+  const readConnectedAccount = async (accountId) => {
     const account = await getStoredSignedInAccount();
-    if (!account || account.identifier.accountId !== expectedAccountId
-      || account.identifier.accountId !== challengeAccountId) {
-      throw new Error("The connected wallet account does not match the trusted expected account.");
+    if (typeof accountId !== "string" || !VALID_NEAR_ACCOUNT_ID.test(accountId)
+      || !account || account.identifier.accountId !== accountId) {
+      throw new Error("The connected wallet account changed during ownership verification.");
     }
     return account;
   };
@@ -171,12 +168,13 @@ export function createMeteorConnectAdapter({
   const wallet = {
     async authenticate() {
       verifiedIdentity = null;
-      const expectedAccountId = await getTrustedExpectedAccountId();
-      const account = await readExpectedConnectedAccount(expectedAccountId);
+      await requireWalletConfiguration();
+      const account = await readConnectedAccount(signedInIdentifier?.accountId);
+      const connectedAccountId = account.identifier.accountId;
       const challenge = await requestIdentity("/api/wallet/challenge", { accountId: account.identifier.accountId });
       if (!exactKeys(challenge, ["id", "accountId", "recipient", "audience", "network", "chainId",
         "purpose", "nonce", "expiresAt", "message"])
-        || challenge.accountId !== expectedAccountId || challenge.network !== "testnet"
+        || challenge.accountId !== connectedAccountId || challenge.network !== "testnet"
         || challenge.chainId !== "testnet" || challenge.purpose !== "wallet-ownership-verification"
         || challenge.audience !== originUrl || challenge.recipient !== new URL(originUrl).host
         || typeof challenge.nonce !== "string" || !/^[A-Za-z0-9+/]{43}=$/.test(challenge.nonce)
@@ -185,7 +183,7 @@ export function createMeteorConnectAdapter({
         || !Number.isSafeInteger(challenge.expiresAt) || clock() >= challenge.expiresAt) {
         throw new Error("Invalid Testnet wallet ownership challenge.");
       }
-      await readExpectedConnectedAccount(expectedAccountId, challenge.accountId);
+      await readConnectedAccount(challenge.accountId);
       const action = await meteorConnect.createAction({
         id: "near::sign_message",
         input: { target: account.identifier, messageParams: {
@@ -193,9 +191,10 @@ export function createMeteorConnectAdapter({
           nonce: Uint8Array.from(atob(challenge.nonce), (character) => character.charCodeAt(0)),
         } },
       });
-      await readExpectedConnectedAccount(expectedAccountId, challenge.accountId);
+      await readConnectedAccount(challenge.accountId);
+      if (clock() >= challenge.expiresAt) throw new Error("Wallet ownership challenge expired before signing.");
       const proof = await action.promptForExecution();
-      if (proof?.accountId !== expectedAccountId || !await getStoredSignedInAccount()) {
+      if (proof?.accountId !== connectedAccountId || !await getStoredSignedInAccount()) {
         throw new Error("Wallet account changed during ownership verification.");
       }
       const { publicKey, signature } = normalizeMeteorMessageResult(proof);

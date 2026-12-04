@@ -1,0 +1,6 @@
+# Preparation only. Installation and service restart require separate authorization.
+[Service]
+WorkingDirectory=/home/ubuntu/near/sentinel-guard-release-cab2417-prepared-20261203
+ExecStart=
+ExecStart=/tmp/opencode/sentinel-guard-validation/node-v22.12.0-linux-x64/bin/node /home/ubuntu/near/sentinel-guard-release-cab2417-prepared-20261203/app/local_ui_server.js
+Environment=SENTINEL_GUARD_EXPECTED_ACCOUNT_ID=defiaudit0x.testnet

@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { runInNewContext } from "node:vm";
 import test from "node:test";
 import { MeteorConnect as ActualMeteorConnect, serializeMessageNep413 } from "@meteorwallet/sdk";
-import { amountToYocto, mountUI, TESTNET_RECIPIENT } from "../ui/controller.mjs";
+import { amountToYocto, mountUI } from "../ui/controller.mjs";
 import {
   createMeteorConnectAdapter,
   mountLocalUI,
@@ -21,13 +21,14 @@ import {
 const require = createRequire(import.meta.url);
 const { createLocalUiServer } = require("../app/local_ui_server.js");
 const { makeProofFixture, verifySyntheticWitness } = require("./wallet_identity_fixture.js");
+const TESTNET_RECIPIENT = "defiaudit0x.testnet";
 
 let guardRequestCounter = 1;
 const fixtureIdentity = (accountId = TESTNET_SELF_TRANSFER_ACCOUNT) => ({
   network: "testnet", accountId, publicKey: `ed25519:${"1".repeat(32)}`,
 });
 const sessionIdentityFetch = async (url) => ({ ok: true, json: async () =>
-  url.endsWith("/config") ? { expectedAccountId: TESTNET_SELF_TRANSFER_ACCOUNT } : fixtureIdentity() });
+  url.endsWith("/config") ? { network: "testnet" } : fixtureIdentity() });
 
 function deferred() {
   let resolve;
@@ -398,7 +399,6 @@ test("UI does not connect on mount and runs only read-only preflight after an ex
   assert.equal(requests[0].options.method, "POST");
   assert.deepEqual(JSON.parse(requests[0].options.body), {
     accountId: "defiaudit0x.testnet",
-    recipient: "defiaudit0x.testnet",
     amountYocto: "50000000000000000000000",
     context: { previous_interactions: 3, account_age_days: 365 },
   });
@@ -760,7 +760,7 @@ test("Meteor ownership authentication is a separate explicit NEP-413 action and 
     windowObject: new FakeWindow(), fetchImpl: async (url, options) => {
       requests.push({ url, options });
       return { ok: true, json: async () => url.endsWith("config")
-        ? { expectedAccountId: identity.accountId } : url.endsWith("challenge") ? challenge : identity };
+        ? { network: "testnet" } : url.endsWith("challenge") ? challenge : identity };
     } });
   const wallet = await adapter.connect();
   assert.deepEqual(actions.map((action) => action.id), ["near::sign_in"]);
@@ -795,7 +795,12 @@ function makePinnedAuthenticationAdapter({
   expectedAccountId,
   accountReads,
   challengeAccountId = expectedAccountId,
-  configResponse = { expectedAccountId },
+  configResponse = { network: "testnet" },
+  configOk = true,
+  challengeOk = true,
+  proofAccountId = expectedAccountId,
+  beforeSignAction = () => {},
+  clock = () => Date.now(),
   challengeExpiresAt = Date.now() + 120_000,
 }) {
   const actions = [];
@@ -816,69 +821,71 @@ function makePinnedAuthenticationAdapter({
     }
     async createAction(action) {
       actions.push(action);
+      if (action.id === "near::sign_message") beforeSignAction();
       return { promptForExecution: async () => {
         prompts.push(action.id);
         if (action.id === "near::sign_in") return expected;
-        return { accountId: expectedAccountId, publicKey: expectedAccountId, signature: "A".repeat(88) };
+        return { accountId: proofAccountId, publicKey: fixtureIdentity(expectedAccountId).publicKey,
+          signature: Buffer.alloc(64, 7).toString("base64") };
       } };
     }
   }
   const adapter = createMeteorConnectAdapter({ MeteorConnect: MeteorStub, webpage_local_storage: {},
-    windowObject: new FakeWindow(challenge.audience), fetchImpl: async (url, options) => {
+    windowObject: new FakeWindow(challenge.audience), clock, fetchImpl: async (url, options) => {
       requests.push({ url, options });
-      return { ok: true, json: async () => url.endsWith("/config")
+      return { ok: url.endsWith("/config") ? configOk : url.endsWith("/challenge") ? challengeOk : true,
+        json: async () => url.endsWith("/config")
         ? configResponse : url.endsWith("/challenge") ? challenge : fixtureIdentity(expectedAccountId) };
     } });
   return { adapter, actions, prompts, requests };
 }
 
-test("expected-account pinning rejects the wrong connected account before challenge issuance", async () => {
+test("a changed connected account is rejected before challenge issuance without a browser pin", async () => {
   const expected = "owner-pinned.testnet";
   const right = { identifier: { blockchain: "near", network: "testnet", accountId: expected } };
   const wrong = { identifier: { blockchain: "near", network: "testnet", accountId: "wrong.testnet" } };
   const f = makePinnedAuthenticationAdapter({ expectedAccountId: expected, accountReads: [right, wrong] });
   const wallet = await f.adapter.connect();
-  await assert.rejects(wallet.authenticate(), /trusted expected account/);
+  await assert.rejects(wallet.authenticate(), /connected wallet account changed/);
   assert.deepEqual(f.requests.map(({ url }) => url), ["/api/wallet/config"]);
   assert.deepEqual(f.prompts, ["near::sign_in"]);
   assert.equal(f.prompts.filter((id) => id === "near::sign_message").length, 0);
 });
 
-test("missing, malformed, or invalid trusted expected-account configuration stops before challenge or NEP-413 action", async () => {
+test("missing, malformed, mainnet, or account-disclosing public configuration stops before signing", async () => {
   const accountId = "owner-pinned.testnet";
   const connected = { identifier: { blockchain: "near", network: "testnet", accountId } };
-  for (const configResponse of [null, {}, { expectedAccountId: "Bad.TESTNET" },
-    { expectedAccountId: "x" }, { expectedAccountId: `${accountId}\n` },
-    { expectedAccountId: accountId, extra: true }]) {
+  for (const configResponse of [null, {}, { network: "mainnet" }, { network: "testnet", extra: true },
+    { expectedAccountId: accountId }, { network: "testnet", expectedAccountId: accountId }]) {
     const f = makePinnedAuthenticationAdapter({ expectedAccountId: accountId,
       accountReads: [connected, connected], configResponse });
     const wallet = await f.adapter.connect();
-    await assert.rejects(wallet.authenticate(), /trusted expected Testnet account/);
+    await assert.rejects(wallet.authenticate(), /not configured for Testnet/);
     assert.deepEqual(f.requests.map(({ url }) => url), ["/api/wallet/config"]);
     assert.deepEqual(f.prompts, ["near::sign_in"]);
     assert.equal(f.actions.some(({ id }) => id === "near::sign_message"), false);
   }
 });
 
-test("expected-account pinning rejects an account change after challenge issuance with zero signing calls", async () => {
+test("challenge binding rejects an account change after issuance with zero signing calls", async () => {
   const expected = "owner-pinned.testnet";
   const right = { identifier: { blockchain: "near", network: "testnet", accountId: expected } };
   const wrong = { identifier: { blockchain: "near", network: "testnet", accountId: "changed.testnet" } };
   const f = makePinnedAuthenticationAdapter({ expectedAccountId: expected, accountReads: [right, right, wrong] });
   const wallet = await f.adapter.connect();
-  await assert.rejects(wallet.authenticate(), /trusted expected account/);
+  await assert.rejects(wallet.authenticate(), /connected wallet account changed/);
   assert.deepEqual(f.requests.map(({ url }) => url), ["/api/wallet/config", "/api/wallet/challenge"]);
   assert.deepEqual(f.prompts, ["near::sign_in"]);
   assert.equal(f.actions.some(({ id }) => id === "near::sign_message"), false);
 });
 
-test("expected-account pinning re-reads immediately before NEP-413 signing and makes no signing call after a last-second change", async () => {
+test("challenge binding re-reads immediately before signing and prevents a prompt after an account change", async () => {
   const expected = "owner-pinned.testnet";
   const right = { identifier: { blockchain: "near", network: "testnet", accountId: expected } };
   const wrong = { identifier: { blockchain: "near", network: "testnet", accountId: "changed.testnet" } };
   const f = makePinnedAuthenticationAdapter({ expectedAccountId: expected, accountReads: [right, right, right, wrong] });
   const wallet = await f.adapter.connect();
-  await assert.rejects(wallet.authenticate(), /trusted expected account/);
+  await assert.rejects(wallet.authenticate(), /connected wallet account changed/);
   assert.deepEqual(f.requests.map(({ url }) => url), ["/api/wallet/config", "/api/wallet/challenge"]);
   assert.deepEqual(f.actions.map(({ id }) => id), ["near::sign_in", "near::sign_message"]);
   assert.deepEqual(f.prompts, ["near::sign_in"]);
@@ -899,6 +906,64 @@ test("stale and account-mismatched challenges are rejected before NEP-413 action
     assert.deepEqual(f.requests.map(({ url }) => url), ["/api/wallet/config", "/api/wallet/challenge"]);
     assert.deepEqual(f.prompts, ["near::sign_in"]);
     assert.equal(f.actions.some(({ id }) => id === "near::sign_message"), false);
+  }
+});
+
+test("server configuration failures stop before challenge issuance or a signature action", async () => {
+  const accountId = "connected.testnet";
+  const connected = { identifier: { blockchain: "near", network: "testnet", accountId } };
+  const f = makePinnedAuthenticationAdapter({ expectedAccountId: accountId,
+    accountReads: [connected], configOk: false });
+  const wallet = await f.adapter.connect();
+  await assert.rejects(wallet.authenticate(), /Server wallet ownership verification failed/);
+  assert.deepEqual(f.requests.map(({ url }) => url), ["/api/wallet/config"]);
+  assert.deepEqual(f.prompts, ["near::sign_in"]);
+});
+
+test("server refusal of a connected account stops before any NEP-413 action without disclosing its pin", async () => {
+  const accountId = "wrong-connected.testnet";
+  const connected = { identifier: { blockchain: "near", network: "testnet", accountId } };
+  const f = makePinnedAuthenticationAdapter({ expectedAccountId: accountId,
+    accountReads: [connected], challengeOk: false });
+  const wallet = await f.adapter.connect();
+  await assert.rejects(wallet.authenticate(), /Server wallet ownership verification failed/);
+  assert.deepEqual(JSON.parse(f.requests[1].options.body), { accountId });
+  assert.deepEqual(f.actions.map(({ id }) => id), ["near::sign_in"]);
+  assert.deepEqual(f.prompts, ["near::sign_in"]);
+});
+
+test("a challenge expiring during action creation cannot open the signature prompt", async () => {
+  const accountId = "connected.testnet";
+  const connected = { identifier: { blockchain: "near", network: "testnet", accountId } };
+  let now = 1000;
+  const f = makePinnedAuthenticationAdapter({ expectedAccountId: accountId,
+    accountReads: [connected], challengeExpiresAt: 2000, clock: () => now,
+    beforeSignAction() { now = 2000; } });
+  const wallet = await f.adapter.connect();
+  await assert.rejects(wallet.authenticate(), /challenge expired before signing/);
+  assert.deepEqual(f.prompts, ["near::sign_in"]);
+});
+
+test("a different proof account or a changed stored account cannot reach backend verification", async () => {
+  const accountId = "connected.testnet";
+  const connected = { identifier: { blockchain: "near", network: "testnet", accountId } };
+  const changed = { identifier: { ...connected.identifier, accountId: "changed.testnet" } };
+  for (const options of [
+    { proofAccountId: "changed.testnet", accountReads: [connected] },
+    { accountReads: [connected, connected, connected, connected, changed] },
+  ]) {
+    const f = makePinnedAuthenticationAdapter({ expectedAccountId: accountId, ...options });
+    const wallet = await f.adapter.connect();
+    await assert.rejects(wallet.authenticate(), /Wallet account changed during ownership verification/);
+    assert.deepEqual(f.requests.map(({ url }) => url), ["/api/wallet/config", "/api/wallet/challenge"]);
+  }
+});
+
+test("frontend source has no dependency on the trusted expected-account configuration", () => {
+  const source = readFileSync(new URL("../ui/main.mjs", import.meta.url), "utf8");
+  assert.doesNotMatch(source, /expectedAccountId|SENTINEL_GUARD_EXPECTED_ACCOUNT_ID/);
+  for (const file of ["../ui/main.mjs", "../ui/controller.mjs", "../ui/index.html"]) {
+    assert.doesNotMatch(readFileSync(new URL(file, import.meta.url), "utf8"), /defiaudit0x\.testnet/);
   }
 });
 
@@ -944,7 +1009,7 @@ async function offlineMessageAdapter(result) {
     fetchImpl: async (url, options) => {
       requests.push({ url, options });
        return { ok: true, json: async () => url.endsWith("/config")
-         ? { expectedAccountId: identity.accountId } : url.endsWith("/challenge") ? challenge : identity };
+          ? { network: "testnet" } : url.endsWith("/challenge") ? challenge : identity };
     } });
   return { wallet: await adapter.connect(), identity, requests, actions, challenge };
 }

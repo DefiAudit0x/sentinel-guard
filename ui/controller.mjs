@@ -11,7 +11,6 @@ import {
   verifySelfTransferOutcome,
 } from "./transaction_verification.mjs";
 
-export const TESTNET_RECIPIENT = "defiaudit0x.testnet";
 export const MAX_AMOUNT_YOCTO = 100000000000000000000000n;
 const PREFLIGHT_TIMEOUT_MS = 15_000;
 const YOCTO_PER_NEAR = 1000000000000000000000000n;
@@ -398,7 +397,6 @@ export function mountUI({
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           accountId,
-          recipient: TESTNET_RECIPIENT,
           amountYocto,
           context,
         }),
@@ -410,7 +408,7 @@ export function mountUI({
         accountRead: Boolean(result.account),
         accountId: result.account?.accountId || accountId,
         balanceYocto: result.account?.balanceYocto ?? null,
-        recipient: result.intent?.transaction?.recipient || TESTNET_RECIPIENT,
+        recipient: result.intent?.transaction?.recipient || "server-configured recipient",
         amountYocto: result.intent?.transaction?.amount_yocto || amountYocto,
         submitted: result.submitted,
         recipientCodeCheck: result.recipientCodeCheck

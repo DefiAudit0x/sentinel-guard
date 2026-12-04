@@ -1,0 +1,88 @@
+# defiaudit.loc.cc — TLS reverse proxy for the AXIOM dashboard API.
+# Caddy terminates TLS and proxies to axiom-api over the compose
+# network. Issuer is ZeroSSL's ACME endpoint (email defiaudit@gmail.com):
+# Let's Encrypt is rate-limited on the shared loc.cc domain (50
+# certs/week for all of loc.cc), and Caddy's automatic ZeroSSL fallback
+# never fired for that 429 — so the CA is set explicitly. NOTE: the
+# `zerossl` issuer is ZeroSSL's proprietary API and needs an API key;
+# the ACME endpoint is used via the `acme` issuer with dir pointing at
+# acme.zerossl.com — Caddy generates the required EAB credentials
+# automatically from the email, no key needed. GET / serves the web
+# dashboard (deploy/dashboard.html: static page with login + status +
+# approvals + queue + tasks; still a public 200, so the domain health
+# check is fine). /health (no auth) and /api/* proxy through and stay
+# bearer-gated by the API itself.
+{
+	email defiaudit@gmail.com
+}
+
+defiaudit.loc.cc {
+	tls {
+		issuer acme {
+			dir https://acme.zerossl.com/v2/DV90
+			email defiaudit@gmail.com
+		}
+	}
+
+	# BEGIN METEOR START ONLY INSPECTION
+	@meteor_start_only path /meteor-start-only /meteor-start-only/*
+	@meteor_start_only_root path /meteor-start-only
+	handle @meteor_start_only {
+		route {
+			forward_auth axiom-api:8000 {
+				uri /api/status
+			}
+			redir @meteor_start_only_root /meteor-start-only/ 308
+			uri strip_prefix /meteor-start-only
+			reverse_proxy host.docker.internal:4182
+		}
+	}
+	# END METEOR START ONLY INSPECTION
+
+	# BEGIN TEMPORARY SENTINEL GUARD BROWSER TEST
+	# Absolute build asset/API paths stay unchanged and require dashboard auth.
+	@sentinel_ui path /sentinel-guard /sentinel-guard/ /assets/* /api/preflight /api/wallet/config /api/wallet/challenge /api/wallet/verify /api/wallet/session /api/self-transfer/preflight
+	@sentinel_entry path /sentinel-guard /sentinel-guard/
+	handle @sentinel_ui {
+		route {
+			forward_auth axiom-api:8000 {
+				uri /api/status
+			}
+			rewrite @sentinel_entry /
+			reverse_proxy host.docker.internal:4174
+		}
+	}
+	# END TEMPORARY SENTINEL GUARD BROWSER TEST
+
+	handle / {
+		root * /srv
+		file_server
+	}
+
+	handle {
+		reverse_proxy axiom-api:8000
+	}
+}
+
+# OpenCode web chat (row: 2026-11-25) — served at its own root because
+# the OpenCode web UI uses absolute asset/API paths and cannot live
+# under a subpath of defiaudit.loc.cc. TLS via the same ZeroSSL ACME
+# issuer. Gated by the dashboard login: forward_auth asks axiom-api
+# /api/status (200 = token valid, 401 = not); the token arrives as
+# the axiom_token cookie set by the dashboard login page. The agent
+# backend is the host systemd service opencode-chat on 127.0.0.1:4096,
+# reached via host.docker.internal (see extra_hosts on caddy).
+chat.defiaudit.loc.cc {
+	tls {
+		issuer acme {
+			dir https://acme.zerossl.com/v2/DV90
+			email defiaudit@gmail.com
+		}
+	}
+
+	forward_auth axiom-api:8000 {
+		uri /api/status
+	}
+
+	reverse_proxy host.docker.internal:4096
+}

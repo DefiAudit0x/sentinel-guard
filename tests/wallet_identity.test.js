@@ -1,9 +1,74 @@
 "use strict";
 
 const assert = require("node:assert/strict");
+const { createPublicKey } = require("node:crypto");
 const test = require("node:test");
-const { createWalletIdentityService: createWalletIdentityServiceImpl } = require("../app/wallet_identity.js");
+const { createWalletIdentityService: createWalletIdentityServiceImpl,
+  verifyEd25519Signature } = require("../app/wallet_identity.js");
 const { makeProofFixture, verifySyntheticWitness } = require("./wallet_identity_fixture.js");
+
+// RFC 8032 section 7.1, Ed25519 TEST 1, TEST 2, and TEST 3:
+// https://www.rfc-editor.org/rfc/rfc8032.html#section-7.1
+// Public verification vectors only; no private keys or runtime signing.
+const ED25519_VECTORS = [
+  {
+    publicKey: "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+    message: "",
+    signature: "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+      + "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+  },
+  {
+    publicKey: "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+    message: "72",
+    signature: "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da"
+      + "085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00",
+  },
+  {
+    publicKey: "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
+    message: "af82",
+    signature: "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac"
+      + "18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a",
+  },
+];
+
+function vectorPublicKey(hex) {
+  return createPublicKey({ format: "der", type: "spki",
+    key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), Buffer.from(hex, "hex")]) });
+}
+
+for (const [index, vector] of ED25519_VECTORS.entries()) {
+  test(`production Ed25519 verifier accepts RFC 8032 vector ${index + 1}`, () => {
+    assert.equal(verifyEd25519Signature(Buffer.from(vector.message, "hex"),
+      vectorPublicKey(vector.publicKey), Buffer.from(vector.signature, "hex")), true);
+  });
+
+  for (const change of ["message", "signature", "publicKey", "truncatedSignature"]) {
+    test(`production Ed25519 verifier rejects vector ${index + 1} with altered ${change}`, () => {
+      const message = Buffer.from(vector.message, "hex");
+      const signature = Buffer.from(vector.signature, "hex");
+      if (change === "signature") signature[0] ^= 1;
+      const publicKey = change === "publicKey"
+        ? ED25519_VECTORS[(index + 1) % ED25519_VECTORS.length].publicKey : vector.publicKey;
+      assert.equal(verifyEd25519Signature(
+        change === "message" ? Buffer.concat([message, Buffer.from([0])]) : message,
+        vectorPublicKey(publicKey),
+        change === "truncatedSignature" ? signature.subarray(0, 63) : signature,
+      ), false);
+    });
+  }
+}
+
+test("production Ed25519 authentication rejects synthetic fixture proofs before any RPC", async () => {
+  let calls = 0;
+  const service = createWalletIdentityServiceImpl({ expectedAccountId: "another-verified.testnet",
+    clock: () => 1000, fetchImpl: async () => { calls += 1; throw new Error("Unexpected RPC"); } });
+  const request = { headers: { host: "127.0.0.1:4173", origin: "http://127.0.0.1:4173" } };
+  const issued = await service.challenge(request, "another-verified.testnet");
+  request.headers.cookie = issued.cookie.split(";")[0];
+  await assert.rejects(service.authenticate(request,
+    makeProofFixture("another-verified.testnet").proof(issued.body)), /signature did not verify/);
+  assert.equal(calls, 0);
+});
 
 function createWalletIdentityService(options = {}) {
   return createWalletIdentityServiceImpl({ ...options, verifySignature: verifySyntheticWitness });
@@ -44,15 +109,17 @@ test("offline fixture proof binds the expected Testnet account to a current Full
   await assert.rejects(f.service.identity(request), /full-access/);
 });
 
-test("challenge issuance requires the trusted expected account and exposes it only through configuration", async () => {
+test("configuration discloses only Testnet readiness while challenge issuance enforces the private pin", async () => {
   const f = await fixture();
-  assert.deepEqual(await f.service.configuration(f.request), { expectedAccountId: "another-verified.testnet" });
+  assert.deepEqual(await f.service.configuration(f.request), { network: "testnet" });
   await assert.rejects(f.service.challenge(f.request, "wrong-account.testnet"), /trusted expected account/);
   const missing = createWalletIdentityService({ fetchImpl: async () => ({
     ok: true, json: async () => ({ jsonrpc: "2.0", id: "x", result: { chain_id: "testnet" } }),
   }) });
   await assert.rejects(missing.challenge(f.request, "another-verified.testnet"), /trusted expected Testnet account/);
   const malformed = createWalletIdentityService({ expectedAccountId: "Bad.TESTNET" });
+  await assert.rejects(missing.configuration(f.request), /trusted expected Testnet account/);
+  await assert.rejects(malformed.configuration(f.request), /trusted expected Testnet account/);
   await assert.rejects(malformed.challenge(f.request, "another-verified.testnet"), /trusted expected Testnet account/);
 });
 

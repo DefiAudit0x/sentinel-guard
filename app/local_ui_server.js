@@ -68,18 +68,18 @@ function sendJson(response, status, value, extraHeaders = {}) {
 
 function validateLocalRequest(request) {
   if (!request || Object.getPrototypeOf(request) !== Object.prototype
-    || Object.keys(request).length !== 4
+    || ![3, 4].includes(Object.keys(request).length)
+    || Object.keys(request).some((key) => !["accountId", "recipient", "amountYocto", "context"].includes(key))
     || !Object.hasOwn(request, "accountId")
-    || !Object.hasOwn(request, "recipient")
     || !Object.hasOwn(request, "amountYocto")
     || !Object.hasOwn(request, "context")) {
-    throw new HttpError(400, "Request must contain only accountId, recipient, amountYocto, and context.");
+    throw new HttpError(400, "Request must contain only accountId, amountYocto, context, and optional recipient.");
   }
   if (typeof request.accountId !== "string" || request.accountId.length < 2
     || request.accountId.length > 64 || !ACCOUNT_ID.test(request.accountId)) {
     throw new HttpError(400, "A valid connected NEAR account is required.");
   }
-  if (request.recipient !== FIXED_RECIPIENT) {
+  if (Object.hasOwn(request, "recipient") && request.recipient !== FIXED_RECIPIENT) {
     throw new HttpError(403, "Only the configured testnet recipient is allowed.");
   }
   if (typeof request.amountYocto !== "string" || !CANONICAL_AMOUNT.test(request.amountYocto)) {
@@ -89,7 +89,7 @@ function validateLocalRequest(request) {
   if (amount <= 0n) throw new HttpError(400, "Amount must be greater than zero.");
   if (amount > MAX_AMOUNT_YOCTO) throw new HttpError(403, "Amount exceeds the local 0.1 NEAR cap.");
   validateLocalContext(request.context);
-  return request;
+  return { ...request, recipient: FIXED_RECIPIENT };
 }
 
 function validateLocalContext(context) {

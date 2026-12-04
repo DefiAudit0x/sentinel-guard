@@ -122,12 +122,24 @@ test("NEP-413 challenge recipient and signed audience bind the authenticated pro
   });
 });
 
-test("server expected-account configuration is authoritative before challenge issuance", async () => {
-  const { fetchImpl } = rpcFetchStub();
+test("omitted generic preflight recipient is resolved only by the server and explicit substitutions still fail", () => {
+  const request = validRequest();
+  delete request.recipient;
+  assert.equal(validateLocalRequest(request).recipient, FIXED_RECIPIENT);
+  for (const recipient of ["attacker.testnet", null, ""]) {
+    assert.throws(() => validateLocalRequest({ ...request, recipient }), /configured testnet recipient/);
+  }
+  assert.throws(() => validateLocalRequest({ ...request, expectedAccountId: "attacker.testnet" }), /only accountId/);
+});
+
+test("public configuration returns only network while the server enforces its private account pin", async () => {
+  const { calls, fetchImpl } = rpcFetchStub();
   await withServer({ fetchImpl, expectedAccountId: "owner-pinned.testnet" }, async (base) => {
     const config = await fetch(`${base}/api/wallet/config`);
     assert.equal(config.status, 200);
-    assert.deepEqual(await config.json(), { expectedAccountId: "owner-pinned.testnet" });
+    const publicConfig = await config.text();
+    assert.deepEqual(JSON.parse(publicConfig), { network: "testnet" });
+    assert.doesNotMatch(publicConfig, /expectedAccountId|SENTINEL_GUARD_EXPECTED_ACCOUNT_ID|owner-pinned/);
     const wrong = await fetch(`${base}/api/wallet/challenge`, {
       method: "POST", headers: { "content-type": "application/json", origin: base },
       body: JSON.stringify({ accountId: "other.testnet" }),
@@ -138,14 +150,20 @@ test("server expected-account configuration is authoritative before challenge is
       body: JSON.stringify({ accountId: "owner-pinned.testnet" }),
     });
     assert.equal(right.status, 200);
+    const challenge = await right.json();
+    assert.equal(challenge.accountId, "owner-pinned.testnet");
+    assert.equal(Object.hasOwn(challenge, "expectedAccountId"), false);
+    assert.doesNotMatch(challenge.message, /expectedAccountId|SENTINEL_GUARD_EXPECTED_ACCOUNT_ID/);
+    assert.equal(calls.length, 0);
   });
 });
 
 test("missing or malformed expected-account configuration fails closed at the server boundary", async () => {
-  for (const expectedAccountId of [null, "Bad.TESTNET"]) {
+  for (const expectedAccountId of [undefined, null, "", "Bad.TESTNET", "valid.testnet\n", 123]) {
     await withServer({ expectedAccountId }, async (base) => {
       const config = await fetch(`${base}/api/wallet/config`);
       assert.equal(config.status, 503);
+      assert.doesNotMatch(await config.text(), /expectedAccountId|SENTINEL_GUARD_EXPECTED_ACCOUNT_ID|Bad\.TESTNET|valid\.testnet/);
       const challenge = await fetch(`${base}/api/wallet/challenge`, {
         method: "POST", headers: { "content-type": "application/json", origin: base },
         body: JSON.stringify({ accountId: "defiaudit0x.testnet" }),
@@ -153,6 +171,81 @@ test("missing or malformed expected-account configuration fails closed at the se
       assert.equal(challenge.status, 403);
     });
   }
+});
+
+test("different private server pins produce the same public configuration", async () => {
+  for (const expectedAccountId of ["private-first.testnet", "private-second.testnet"]) {
+    await withServer({ expectedAccountId }, async (base) => {
+      const response = await fetch(`${base}/api/wallet/config`);
+      assert.equal(response.status, 200);
+      assert.deepEqual(await response.json(), { network: "testnet" });
+    });
+  }
+});
+
+test("client query, headers, and request fields cannot override the private server pin", async () => {
+  const { calls, fetchImpl } = rpcFetchStub();
+  await withServer({ fetchImpl, expectedAccountId: "private-owner.testnet" }, async (base) => {
+    const query = "?expectedAccountId=attacker.testnet&SENTINEL_GUARD_EXPECTED_ACCOUNT_ID=attacker.testnet";
+    const headers = { origin: base, "content-type": "application/json",
+      "x-expected-account-id": "attacker.testnet" };
+    const config = await fetch(`${base}/api/wallet/config${query}`, { headers });
+    assert.deepEqual(await config.json(), { network: "testnet" });
+    const wrong = await fetch(`${base}/api/wallet/challenge${query}`, {
+      method: "POST", headers, body: JSON.stringify({ accountId: "attacker.testnet" }),
+    });
+    assert.equal(wrong.status, 403);
+    for (const override of ["expectedAccountId", "SENTINEL_GUARD_EXPECTED_ACCOUNT_ID"]) {
+      const extra = await fetch(`${base}/api/wallet/challenge`, {
+        method: "POST", headers,
+        body: JSON.stringify({ accountId: "private-owner.testnet", [override]: "attacker.testnet" }),
+      });
+      assert.equal(extra.status, 400);
+    }
+    const configPost = await fetch(`${base}/api/wallet/config`, {
+      method: "POST", headers, body: JSON.stringify({ expectedAccountId: "attacker.testnet" }),
+    });
+    assert.equal(configPost.status, 405);
+    const issued = await fetch(`${base}/api/wallet/challenge${query}`, {
+      method: "POST", headers, body: JSON.stringify({ accountId: "private-owner.testnet" }),
+    });
+    assert.equal(issued.status, 200);
+    const challenge = await issued.json();
+    const cookie = issued.headers.get("set-cookie").split(";")[0];
+    const proof = makeProofFixture("private-owner.testnet").proof(challenge);
+    const injectedProof = await fetch(`${base}/api/wallet/verify`, {
+      method: "POST", headers: { ...headers, cookie },
+      body: JSON.stringify({ ...proof, expectedAccountId: "attacker.testnet" }),
+    });
+    assert.equal(injectedProof.status, 401);
+    const replay = await fetch(`${base}/api/wallet/verify`, {
+      method: "POST", headers: { ...headers, cookie }, body: JSON.stringify(proof),
+    });
+    assert.equal(replay.status, 401);
+    assert.equal(calls.length, 0);
+  });
+});
+
+test("public configuration preserves Host, Origin, and forwarded-origin rejection", async () => {
+  await withServer({}, async (base) => {
+    for (const [headers, status] of [
+      [{ host: "invalid.invalid" }, 403],
+      [{ origin: "https://invalid.invalid" }, 403],
+      [{ "x-forwarded-host": "invalid.invalid", "x-forwarded-proto": "https" }, 503],
+    ]) {
+      // Use raw HTTP: Node fetch normalizes Host instead of sending this negative case.
+      const response = await new Promise((resolve, reject) => {
+        http.get(`${base}/api/wallet/config`, { headers }, (incoming) => {
+          let body = "";
+          incoming.setEncoding("utf8");
+          incoming.on("data", (chunk) => { body += chunk; });
+          incoming.on("end", () => resolve({ status: incoming.statusCode, body }));
+        }).on("error", reject);
+      });
+      assert.equal(response.status, status);
+      assert.doesNotMatch(response.body, /expectedAccountId|SENTINEL_GUARD_EXPECTED_ACCOUNT_ID|defiaudit0x/);
+    }
+  });
 });
 
 test("wallet challenges reject unapproved forwarded origins", async () => {

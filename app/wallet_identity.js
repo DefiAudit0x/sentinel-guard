@@ -92,11 +92,15 @@ function validateExpectedAccountId(value) {
   return value;
 }
 
+function verifyEd25519Signature(digest, key, signatureBytes) {
+  return verify(null, digest, key, signatureBytes);
+}
+
 function createWalletIdentityService({
   fetchImpl = globalThis.fetch,
   clock = () => Date.now(),
   expectedAccountId = process.env.SENTINEL_GUARD_EXPECTED_ACCOUNT_ID,
-  verifySignature = (digest, key, signatureBytes) => verify(null, digest, key, signatureBytes),
+  verifySignature = verifyEd25519Signature,
 } = {}) {
   const challenges = new Map();
   const sessions = new Map();
@@ -117,10 +121,10 @@ function createWalletIdentityService({
   };
   return {
     async configuration(request) {
-      // The account is public configuration, but the application origin is still
-      // authenticated so another origin cannot use this as a cross-origin oracle.
+      // Validate readiness without disclosing the server's trusted account pin.
       applicationOrigin(request);
-      return { expectedAccountId: configuredExpectedAccountId() };
+      configuredExpectedAccountId();
+      return { network: NETWORK };
     },
     async challenge(request, accountId) {
       prune();
@@ -216,4 +220,4 @@ function createWalletIdentityService({
   };
 }
 
-module.exports = { createWalletIdentityService };
+module.exports = { createWalletIdentityService, verifyEd25519Signature };
