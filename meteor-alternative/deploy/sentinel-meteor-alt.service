@@ -1,0 +1,36 @@
+[Unit]
+Description=Sentinel Guard Meteor-alternative (loopback only, Testnet, NO-GO)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu/sentinel-meteor-alt/app
+EnvironmentFile=/home/ubuntu/sentinel-meteor-alt/sentinel.env
+ExecStart=/usr/bin/python3 -B /home/ubuntu/sentinel-meteor-alt/app/http_api.py --host 127.0.0.1 --port 4187 --db /home/ubuntu/sentinel-meteor-alt/data/ledger.sqlite3
+Restart=on-failure
+RestartSec=5
+# Hardening: loopback payment-attempt control surface, no TLS/user
+# auth model yet, so the process gets the minimum it needs.
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/ubuntu/sentinel-meteor-alt/data
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictRealtime=true
+UMask=0077
+# stdout/stderr only; the app never logs tokens, headers, or paths.
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

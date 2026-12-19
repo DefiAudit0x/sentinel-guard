@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sentinel Guard — Testnet Attempt Console</title>
+<style>
+:root{color-scheme:dark;--bg:#0d1117;--panel:#161b22;--line:#30363d;--text:#e6edf3;--muted:#9da7b3;--accent:#2f81f7;--ok:#3fb950;--warn:#d29922;--bad:#f85149;--unknown:#db6d28}
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--text);line-height:1.45}
+main{max-width:860px;margin:0 auto;padding:16px}
+h1{font-size:1.35rem;margin:8px 0 4px}
+h2{font-size:1.05rem;margin:0 0 10px}
+p{margin:6px 0}
+.muted{color:var(--muted);font-size:.9rem}
+.banner{border:1px solid var(--warn);background:#2d2103;border-radius:10px;padding:12px 14px;margin:12px 0}
+.banner strong{color:#f0c75e}
+.banner ul{margin:6px 0 0;padding-inline-start:20px}
+section{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;margin:14px 0}
+label{display:block;font-weight:600;margin:12px 0 4px}
+input,textarea{width:100%;padding:10px;border-radius:8px;border:1px solid var(--line);background:#0d1117;color:var(--text);font-size:1rem}
+input[readonly]{color:var(--muted)}
+button{margin-top:14px;padding:11px 18px;border:0;border-radius:8px;background:var(--accent);color:#fff;font-size:1rem;font-weight:600;cursor:pointer;min-height:44px}
+button.secondary{background:#21262d;border:1px solid var(--line);color:var(--text)}
+button:disabled{opacity:.45;cursor:not-allowed}
+button:focus-visible,input:focus-visible,textarea:focus-visible{outline:3px solid #79b8ff;outline-offset:2px}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:end}
+.row>div{flex:1 1 220px}
+pre{background:#0d1117;border:1px solid var(--line);border-radius:8px;padding:12px;overflow:auto;white-space:pre-wrap;word-break:break-word;font-size:.85rem}
+.badge{display:inline-block;padding:3px 12px;border-radius:999px;font-weight:700;font-size:.85rem;border:1px solid var(--line)}
+.badge-PENDING{background:#1c2d4d;color:#79b8ff}
+.badge-UNKNOWN{background:#3d2408;color:#ffa657}
+.badge-CONFIRMED{background:#0f2d18;color:var(--ok)}
+.badge-NOT_EXECUTED{background:#2d2103;color:#f0c75e}
+.badge-HELD{background:#3d1114;color:#ff9d97}
+.badge-RESERVED{background:#21262d;color:var(--muted)}
+.alert{border-radius:10px;padding:12px 14px;margin:12px 0;display:none}
+.alert.show{display:block}
+.alert-danger{border:1px solid var(--bad);background:#3d1114}
+.alert-warn{border:1px solid var(--warn);background:#2d2103}
+.alert-ok{border:1px solid var(--ok);background:#0f2d18}
+.abort{border:1px solid var(--bad);background:#2a0e10;border-radius:10px;padding:12px 14px;margin:12px 0}
+.abort strong{color:#ff9d97}
+#log{max-height:220px}
+@media (max-width:560px){main{padding:10px}button{width:100%}}
+</style>
+</head>
+<body>
+<main>
+<h1>Sentinel Guard — Testnet Attempt Console</h1>
+<p class="muted">Local loopback UI only. Not deployed. Wallet integration is manual.</p>
+
+<div class="banner" role="alert">
+<strong>Read before any action</strong>
+<ul>
+<li>Testnet only. Any mainnet prompt means abort — do not sign.</li>
+<li>Product status: NO-GO / NOT SELLABLE. Stage 2 is blocked.</li>
+<li>UNKNOWN is never retried. If the outcome is ambiguous, do not pay again — reconcile read-only only.</li>
+<li>Muse never signs. The owner signs once in his own wallet.</li>
+<li>One attempt only. Whatever happens, do not send a second time.</li>
+</ul>
+</div>
+
+<section aria-labelledby="auth-h">
+<h2 id="auth-h">1. Operator token</h2>
+<p class="muted">The token is kept in page memory only — never in localStorage or sessionStorage, and it is gone when this tab closes. This page shell contains no data and no secrets; every API call still requires the token.</p>
+<label for="token">Bearer token</label>
+<input id="token" type="password" autocomplete="off" placeholder="Paste the local API token">
+<div class="row">
+<button id="save-token" type="button">Use token for this tab</button>
+<button id="clear-token" type="button" class="secondary">Clear token</button>
+</div>
+<p id="token-state" class="muted" aria-live="polite">No token set. API calls will be rejected.</p>
+</section>
+
+<section aria-labelledby="intent-h">
+<h2 id="intent-h">2. Create intent</h2>
+<label for="account">From account (fixed, Direction D)</label>
+<input id="account" type="text" value="defiaudit0x.testnet" readonly>
+<label for="recipient">Recipient (.testnet account)</label>
+<input id="recipient" type="text" value="defiaudit0x.testnet" autocomplete="off" spellcheck="false">
+<label for="amount">Amount (NEAR, testnet, max 10)</label>
+<input id="amount" type="text" inputmode="decimal" value="0.0001" autocomplete="off">
+<label for="purpose">Purpose (off-chain note, max 200 chars)</label>
+<input id="purpose" type="text" maxlength="200" placeholder="e.g. sentinel trial">
+<button id="create-intent" type="button">Create intent</button>
+<p class="muted">Service intent ID: <span id="intent-id">—</span></p>
+</section>
+
+<section aria-labelledby="reserve-h">
+<h2 id="reserve-h">3. Preflight and reserve</h2>
+<p class="muted">Read-only checks on two RPC endpoints, then a durable reservation. This returns a wallet prompt payload only — it never signs or broadcasts.</p>
+<button id="reserve" type="button" disabled>Preflight and reserve</button>
+<div id="wallet-prompt-wrap" hidden>
+<h3>Wallet prompt — check every field in your wallet</h3>
+<pre id="wallet-prompt" aria-live="polite"></pre>
+<div class="abort" role="alert">
+<strong>Abort and do not sign if any of these is true:</strong>
+<ul id="abort-list"></ul>
+</div>
+</div>
+</section>
+
+<section aria-labelledby="hash-h">
+<h2 id="hash-h">4. Submit transaction hash</h2>
+<p class="muted">After signing once in your own wallet, paste the transaction hash here. The hash is an unverified claim until reconciliation binds it to on-chain evidence.</p>
+<label for="attempt-id">Attempt ID</label>
+<input id="attempt-id" type="text" autocomplete="off" spellcheck="false" placeholder="Filled automatically after reserve">
+<label for="tx-hash">Transaction hash</label>
+<input id="tx-hash" type="text" autocomplete="off" spellcheck="false">
+<button id="submit-hash" type="button">Submit tx hash</button>
+</section>
+
+<section aria-labelledby="status-h">
+<h2 id="status-h">5. Reconcile and status</h2>
+<p>State: <span id="state-badge" class="badge badge-RESERVED">—</span></p>
+<div id="unknown-warning" class="alert alert-danger" role="alert">
+<strong>UNKNOWN — do not pay again.</strong> The outcome is ambiguous and UNKNOWN is never retried. Use read-only reconciliation only.
+</div>
+<div id="held-warning" class="alert alert-warn" role="alert">
+<strong>HELD — do not pay again.</strong> This attempt needs reconciliation or operator review before anything else.
+</div>
+<div id="confirmed-note" class="alert alert-ok" role="status">
+<strong>CONFIRMED.</strong> Bound on-chain evidence matched on both endpoints. No further action.
+</div>
+<div class="row">
+<button id="reconcile" type="button">Reconcile (read-only)</button>
+<button id="refresh-status" type="button" class="secondary">Refresh status</button>
+</div>
+<pre id="status-view" aria-live="polite">No status loaded yet.</pre>
+</section>
+
+<section aria-labelledby="operator-h">
+<h2 id="operator-h">6. Operator decision</h2>
+<p class="muted">Enabled only after a verified NOT_EXECUTED result. A decision authorizes one fresh attempt with a new attempt ID; it never replaces chain evidence and never retries automatically.</p>
+<label for="operator">Operator</label>
+<input id="operator" type="text" autocomplete="off" placeholder="e.g. owner">
+<label for="reason">Reason</label>
+<textarea id="reason" rows="3" maxlength="500"></textarea>
+<button id="operator-decision" type="button" disabled>Record operator decision</button>
+</section>
+
+<section aria-labelledby="log-h">
+<h2 id="log-h">Log</h2>
+<pre id="log" aria-live="polite"></pre>
+</section>
+</main>
+
+<script>
+"use strict";
+let token = "";
+let intentId = "";
+const $ = (id) => document.getElementById(id);
+const logEl = $("log");
+function log(msg) {
+  const line = new Date().toISOString() + " " + msg;
+  logEl.textContent = (logEl.textContent + line + "\n").slice(-8000);
+}
+function nearToYocto(text) {
+  const t = String(text).trim();
+  if (!/^[0-9]+(\.[0-9]{1,24})?$/.test(t)) throw new Error("Amount must be a plain decimal with at most 24 decimal places.");
+  const parts = t.split(".");
+  const whole = BigInt(parts[0]);
+  const frac = BigInt(((parts[1] || "") + "000000000000000000000000").slice(0, 24));
+  const yocto = whole * (10n ** 24n) + frac;
+  if (yocto <= 0n) throw new Error("Amount must be positive.");
+  if (yocto > 10n * (10n ** 24n)) throw new Error("Amount exceeds the 10 NEAR cap.");
+  return yocto.toString();
+}
+async function api(method, path, body, extraHeaders) {
+  const headers = Object.assign({"Content-Type": "application/json"}, extraHeaders || {});
+  if (token) headers["Authorization"] = "Bearer " + token;
+  const resp = await fetch(path, {
+    method: method,
+    headers: headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+    credentials: "same-origin"
+  });
+  let data = null;
+  try { data = await resp.json(); } catch (e) { data = null; }
+  if (!resp.ok) {
+    const code = data && data.error ? data.error.code : "HTTP_" + resp.status;
+    const message = data && data.error ? data.error.message : "request failed";
+    throw new Error(code + ": " + message);
+  }
+  return data;
+}
+function attemptId() { return $("attempt-id").value.trim(); }
+function setState(state) {
+  const badge = $("state-badge");
+  badge.textContent = state || "—";
+  badge.className = "badge badge-" + (state || "RESERVED");
+  $("unknown-warning").className = "alert alert-danger" + (state === "UNKNOWN" ? " show" : "");
+  $("held-warning").className = "alert alert-warn" + (state === "HELD" ? " show" : "");
+  $("confirmed-note").className = "alert alert-ok" + (state === "CONFIRMED" ? " show" : "");
+  $("operator-decision").disabled = state !== "NOT_EXECUTED";
+}
+async function refreshStatus() {
+  const id = attemptId();
+  if (!id) throw new Error("No attempt ID yet.");
+  const status = await api("GET", "/attempts/" + encodeURIComponent(id));
+  $("status-view").textContent = JSON.stringify(status, null, 2);
+  setState(status.state);
+  if ((status.next_actions || []).includes("do_not_pay_again")) {
+    log("Status says do_not_pay_again. Do not send another payment.");
+  }
+  return status;
+}
+$("save-token").addEventListener("click", () => {
+  token = $("token").value;
+  $("token").value = "";
+  $("token-state").textContent = token ? "Token set in page memory for this tab only." : "No token set. API calls will be rejected.";
+  log(token ? "Token set (memory only)." : "Token cleared.");
+});
+$("clear-token").addEventListener("click", () => {
+  token = "";
+  $("token").value = "";
+  $("token-state").textContent = "No token set. API calls will be rejected.";
+  log("Token cleared.");
+});
+$("create-intent").addEventListener("click", async () => {
+  try {
+    const body = {
+      account: $("account").value.trim(),
+      recipient: $("recipient").value.trim(),
+      amount_yocto: nearToYocto($("amount").value),
+      purpose: $("purpose").value.trim()
+    };
+    const idem = "ui-" + Date.now() + "-" + Math.random().toString(36).slice(2, 10);
+    const out = await api("POST", "/intents", body, {"Idempotency-Key": idem});
+    intentId = out.service_intent_id;
+    $("intent-id").textContent = intentId;
+    $("reserve").disabled = false;
+    log("Intent created: " + intentId);
+  } catch (e) { log("Create intent failed: " + e.message); }
+});
+$("reserve").addEventListener("click", async () => {
+  try {
+    if (!intentId) throw new Error("Create an intent first.");
+    const out = await api("POST", "/intents/" + encodeURIComponent(intentId) + "/preflight-reserve", {});
+    const prompt = out.wallet_prompt;
+    $("wallet-prompt").textContent = JSON.stringify(prompt, null, 2);
+    const list = $("abort-list");
+    list.textContent = "";
+    (prompt.abort_conditions || []).forEach((item) => {
+      const li = document.createElement("li");
+      li.textContent = item;
+      list.appendChild(li);
+    });
+    $("wallet-prompt-wrap").hidden = false;
+    if (prompt.attempt_id) $("attempt-id").value = prompt.attempt_id;
+    setState("PENDING");
+    log("Reserved. Sign once in your own wallet, then submit the tx hash. Do not send twice.");
+  } catch (e) { log("Preflight/reserve failed: " + e.message); }
+});
+$("submit-hash").addEventListener("click", async () => {
+  try {
+    const id = attemptId();
+    if (!id) throw new Error("No attempt ID yet.");
+    const out = await api("POST", "/attempts/" + encodeURIComponent(id) + "/tx-hash",
+      {tx_hash: $("tx-hash").value.trim()});
+    log("Tx hash recorded (unverified claim): state=" + out.state);
+    await refreshStatus();
+  } catch (e) { log("Submit hash failed: " + e.message); }
+});
+$("reconcile").addEventListener("click", async () => {
+  try {
+    const id = attemptId();
+    if (!id) throw new Error("No attempt ID yet.");
+    const out = await api("POST", "/attempts/" + encodeURIComponent(id) + "/reconcile", {});
+    log("Reconcile decision: " + out.decision + " state=" + out.state);
+    if (out.state === "UNKNOWN") log("UNKNOWN is never retried. Do not pay again.");
+    await refreshStatus();
+  } catch (e) { log("Reconcile failed: " + e.message); }
+});
+$("refresh-status").addEventListener("click", async () => {
+  try { await refreshStatus(); } catch (e) { log("Status failed: " + e.message); }
+});
+$("operator-decision").addEventListener("click", async () => {
+  try {
+    const id = attemptId();
+    if (!id) throw new Error("No attempt ID yet.");
+    const out = await api("POST", "/attempts/" + encodeURIComponent(id) + "/operator-decision", {
+      operator: $("operator").value.trim(),
+      reason: $("reason").value.trim(),
+      approve_new_attempt: true
+    });
+    log("Operator decision recorded: " + out.decision_id + ". A fresh attempt still needs a new reserve; nothing was retried automatically.");
+    $("operator-decision").disabled = true;
+  } catch (e) { log("Operator decision failed: " + e.message); }
+});
+log("UI loaded. Testnet only. NO-GO / NOT SELLABLE. Stage 2 blocked.");
+</script>
+</body>
+</html>
